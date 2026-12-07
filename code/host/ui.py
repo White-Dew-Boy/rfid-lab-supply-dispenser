@@ -438,9 +438,12 @@ class App(tk.Tk):
     def refresh_ledger(self):
         self.ledger_tree.delete(*self.ledger_tree.get_children())
         for r in self.ledger.list_ledger():
+            note = r["note"]
+            if r["kind"] == "borrow" and r["result"] == 25 and note.startswith("余额不足，需 "):
+                note = f"余额不足，需 {money(r['amount'])}"
             self.ledger_tree.insert("", "end", values=(
                 r["ts"], r["uid"], r["kind"], money(r["amount"]),
-                money(r["balance"]), r["result"], r["note"]))
+                money(r["balance"]), r["result"], note))
         s = self.ledger.summary()
         self.summary.config(text="共 %d 条，成功 %d，失败 %d，累计消费 %s"
                             % (s["total"], s["ok"], s["fail"], money(s["spent"])))

@@ -15,6 +15,7 @@ import time
 
 import lock_proto as lp
 import rfid_proto as rp
+from db import money
 
 
 class SerialTransport:
@@ -231,9 +232,10 @@ class Service:
 
         balance, _ = self.read_wallet(block)
         if balance < goods["price"]:
+            required = money(goods["price"])
             self.ledger.add_ledger(uid, "borrow", goods["price"], balance, 25,
-                                   "余额不足，需 %d 分" % goods["price"])
-            raise ServiceError("余额不足：余额 %d 分，需 %d 分" % (balance, goods["price"]))
+                                   f"余额不足，需 {required}")
+            raise ServiceError(f"余额不足：余额 {money(balance)}，需 {required}")
 
         new_balance = self.pay(block, goods["price"])
 
@@ -244,7 +246,7 @@ class Service:
         except Exception as exc:
             self.ledger.add_ledger(uid, "borrow", goods["price"], new_balance, 97,
                                    "已扣款但开锁失败：%s" % exc)
-            raise ServiceError("已扣款 %d 分，但开锁失败：%s" % (goods["price"], exc))
+            raise ServiceError(f"已扣款 {money(goods['price'])}，但开锁失败：{exc}")
 
         return {"uid": uid, "goods": goods["name"], "paid": goods["price"],
                 "balance": new_balance, "hold_ms": hold}

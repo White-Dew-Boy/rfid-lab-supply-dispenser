@@ -70,8 +70,11 @@ def yuan_to_cents(text):
 
 
 def money(cents):
-    """把分数金额格式化成元，两位小数。"""
-    return "%d.%02d 元" % (int(cents) // 100, int(cents) % 100)
+    """把以分存储的金额格式化为两位小数的元金额。"""
+    cents = int(cents)
+    yuan, remainder = divmod(abs(cents), 100)
+    sign = "-" if cents < 0 else ""
+    return f"{sign}{yuan}.{remainder:02d} 元"
 
 
 class Ledger:
