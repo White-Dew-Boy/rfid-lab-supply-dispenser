@@ -21,8 +21,8 @@
   - 开锁时长与次数存在模拟 EEPROM 里，掉电不丢
 """
 
-import rfid_proto as rp
-import lock_proto as lp
+from host import lock_proto as lp
+from host import rfid_proto as rp
 
 FAULT_NO_CARD = 20
 FAULT_AUTH = 22
@@ -109,7 +109,7 @@ class HfNode:
     def handle(self, frame):
         """接收一帧下发，返回一帧应答。帧格式按 rfid_proto 校验。"""
         command = frame[6] | (frame[7] << 8)
-        payload = frame[8:-1]
+        payload = rp._unescape(frame, 8, len(frame) - 1)
 
         if command == rp.CMD_REQUEST:
             if self.present is None:

@@ -21,7 +21,10 @@ CRC：CRC-16/MODBUS，多项式 0xA001 反射，初值 0xFFFF，低位先发。
 已有寄存器（实训 1 使用）：0x0000 至 0x0003 节点地址，由 FF 30 开头的专用帧配置。
 """
 
-from rfid_proto import _xor
+if __package__:
+    from .rfid_proto import _xor
+else:
+    from rfid_proto import _xor
 
 
 def crc16(buf):

@@ -20,11 +20,7 @@
 
 import argparse
 import os
-import shutil
-import socket
 import sys
-import tempfile
-import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,97 +31,14 @@ import link
 import lock_proto as lp
 import rfid_proto as rp
 import service as svc
-import simulator as sim
-
-
-# --------------------------------------------------------------- 回环服务器
-class _EchoHandler:
-    """把 socket 收到的字节流按帧拆开，交给模拟节点处理，再把应答写回。"""
-
-    def __init__(self, node, split):
-        self.node = node
-        self.split = split
-
-    def handle(self, conn):
-        buf = bytearray()
-        while True:
-            chunk = conn.recv(256)
-            if not chunk:
-                return
-            buf.extend(chunk)
-            while True:
-                frame = self.split(buf)
-                if frame is None:
-                    break
-                resp = self.node.handle(frame)
-                if resp:
-                    conn.sendall(resp)
-
-
-class HfHandler(_EchoHandler):
-    def __init__(self, node):
-        super().__init__(node, self._split)
-
-    @staticmethod
-    def _split(buf):
-        got = link.hf_frame_slice(buf)
-        if got is None:
-            return None
-        start, end = got
-        frame = bytes(buf[start:end])
-        del buf[:end]
-        return frame
-
-
-class LockHandler(_EchoHandler):
-    def __init__(self, node):
-        super().__init__(node, self._split)
-
-    @staticmethod
-    def _split(buf):
-        end = link.lock_request_end(buf)
-        if end is None:
-            return None
-        frame = bytes(buf[:end])
-        del buf[:end]
-        return frame
-
-
-class LoopServer(threading.Thread):
-    def __init__(self, handler, name):
-        super().__init__(daemon=True, name=name)
-        self.handler = handler
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(1)
-        self.addr = self.sock.getsockname()
-        self.error = None
-
-    def run(self):
-        try:
-            conn, _ = self.sock.accept()
-        except OSError:
-            return
-        try:
-            self.handler.handle(conn)
-        except OSError as exc:
-            self.error = exc
-        finally:
-            try:
-                conn.close()
-            except OSError:
-                pass
-
-    def stop(self):
-        try:
-            self.sock.close()
-        except OSError:
-            pass
 
 
 # ------------------------------------------------------------------- 自测
 def selftest():
+    sys.path.insert(0, os.path.dirname(HERE))
+    from simulator import nodes as sim
+    from simulator.server import serve_nodes
+
     cases = []
 
     def check(name, cond, detail=""):
@@ -179,57 +92,52 @@ def selftest():
     hf.place(uid)
     lock = sim.LockNode(slave=0x0C)
 
-    hf_srv = LoopServer(HfHandler(hf), "hf-sim")
-    lock_srv = LoopServer(LockHandler(lock), "lock-sim")
-    hf_srv.start()
-    lock_srv.start()
-
-    tmpdir = tempfile.mkdtemp(prefix="netcheck_")
-    transport = link.SocketTransport(hf_srv.addr, lock_srv.addr, timeout=2.0)
     try:
-        transport.open()
-        ledger = db.Ledger(os.path.join(tmpdir, "ledger.db"))
-        service = svc.Service(transport, ledger)
+        with serve_nodes(hf, lock) as (hf_addr, lock_addr):
+            transport = link.SocketTransport(hf_addr, lock_addr, timeout=2.0)
+            ledger = db.Ledger(":memory:")
+            try:
+                transport.open()
+                service = svc.Service(transport, ledger)
 
-        r = service.issue("张三", "20240101", 1, 1, 2000)
-        check("WiFi 发卡", r["uid"] == "398BBE96" and r["balance"] == 2000, r["uid"])
+                r = service.issue("张三", "20240101", 1, 1, 2000)
+                check("WiFi 发卡", r["uid"] == "398BBE96" and r["balance"] == 2000, r["uid"])
 
-        balance, _ = service.read_wallet()
-        check("WiFi 读钱包", balance == 2000, "%d 分" % balance)
+                balance, _ = service.read_wallet()
+                check("WiFi 读钱包", balance == 2000, "%d 分" % balance)
 
-        r = service.borrow(1, 0x0C)
-        check("WiFi 扣款并开锁", r["balance"] == 1700 and r["hold_ms"] == 2000, str(r))
+                r = service.borrow(1, 0x0C)
+                check("WiFi 扣款并开锁", r["balance"] == 1700 and r["hold_ms"] == 2000, str(r))
 
-        conf = service.lock_config(0x0C)
-        check("WiFi 读门禁配置",
-              conf["hold_ms"] == 2000 and conf["count"] == 1 and conf["version"] == 1, str(conf))
+                conf = service.lock_config(0x0C)
+                check("WiFi 读门禁配置",
+                      conf["hold_ms"] == 2000 and conf["count"] == 1 and conf["version"] == 1, str(conf))
 
-        service.lock_set_hold(0x0C, 800)
-        check("WiFi 写开锁时长", service.lock_config(0x0C)["hold_ms"] == 800)
+                service.lock_set_hold(0x0C, 800)
+                check("WiFi 写开锁时长", service.lock_config(0x0C)["hold_ms"] == 800)
 
-        r = service.borrow(1, 0x0C)
-        check("改时长后领用取新时长", r["hold_ms"] == 800, str(r))
+                r = service.borrow(1, 0x0C)
+                check("改时长后领用取新时长", r["hold_ms"] == 800, str(r))
 
-        r = service.recharge(500, 0x0C)
-        check("WiFi 充值", r["amount"] == 500 and r["balance"] == 1900, str(r))
+                r = service.recharge(500, 0x0C)
+                check("WiFi 充值", r["amount"] == 500 and r["balance"] == 1900, str(r))
 
-        r = service.borrow(3, 0x0C)          # 面包板 1200 分
-        check("WiFi 大额领用", r["balance"] == 700, str(r))
-        try:
-            service.borrow(3, 0x0C)
-            check("WiFi 余额不足被拒", False, "未抛异常")
-        except svc.ServiceError as exc:
-            check("WiFi 余额不足被拒", "余额不足" in str(exc), str(exc)[:40])
+                r = service.borrow(3, 0x0C)          # 面包板 1200 分
+                check("WiFi 大额领用", r["balance"] == 700, str(r))
+                try:
+                    service.borrow(3, 0x0C)
+                    check("WiFi 余额不足被拒", False, "未抛异常")
+                except svc.ServiceError as exc:
+                    check("WiFi 余额不足被拒", "余额不足" in str(exc), str(exc)[:40])
 
-        service.lock_reset_count(0x0C)
-        check("WiFi 清开锁计数", service.lock_config(0x0C)["count"] == 0)
+                service.lock_reset_count(0x0C)
+                check("WiFi 清开锁计数", service.lock_config(0x0C)["count"] == 0)
+
+            finally:
+                transport.close()
+                ledger.close()
     except Exception as exc:
         check("端到端未抛异常", False, "%s: %s" % (type(exc).__name__, exc))
-    finally:
-        transport.close()
-        hf_srv.stop()
-        lock_srv.stop()
-        shutil.rmtree(tmpdir, ignore_errors=True)
 
     passed = 0
     for name, ok, detail in cases:

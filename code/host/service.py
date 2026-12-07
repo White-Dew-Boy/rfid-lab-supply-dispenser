@@ -12,11 +12,16 @@
 这一点与实训 4 的差别在于顺序被判据约束，不再是两条互不相关的指令。
 """
 
+from pathlib import Path
+import sys
 import time
 
 import lock_proto as lp
 import rfid_proto as rp
-import simulator as sim
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from simulator import nodes as sim
 
 
 class SimTransport:

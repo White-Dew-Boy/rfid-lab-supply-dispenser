@@ -13,7 +13,8 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| [code/host](code/host/) | Python 上位机、Tkinter 界面、通信协议、节点模拟器和链路自检工具 |
+| [code/host](code/host/) | Python 上位机、Tkinter 界面、通信协议和链路自检工具 |
+| [code/simulator](code/simulator/) | 可独立启动的高频读卡和门禁 TCP 模拟节点 |
 | [code/firmware/hf_node](code/firmware/hf_node/) | 3 号高频读卡节点的 Keil C51 工程 |
 | [code/firmware/lock_node](code/firmware/lock_node/) | 12 号门禁节点的 Keil C51 工程，通过 Modbus RTU 控制继电器 |
 | [code/tools](code/tools/) | 串口调试和固件维护脚本 |
@@ -21,7 +22,7 @@
 
 ## 运行上位机
 
-在仓库根目录运行以下命令。图形界面需要带 Tkinter 和 Tcl/Tk 的 Python 3。窗口默认使用模拟节点，可以在没有实验硬件的情况下演示发卡、充值和领用。
+在仓库根目录运行以下命令。图形界面需要带 Tkinter 和 Tcl/Tk 的 Python 3。窗口默认进入内置模拟模式，也可连接独立模拟节点。
 
 ```powershell
 python code/host/start.py gui
@@ -34,7 +35,7 @@ python code/host/start.py gui
 | Wi-Fi | 电脑与 12 号网卡加入 3 号网卡建立的热点，两块网卡启用 TCP 服务器。设置 `[net]` 下的 `mode = wifi`，并将 `hf_host` 和 `lock_host` 分别填为读卡节点和门禁节点的实际 `IP:端口`。 |
 | 有线串口 | 安装 `pyserial`，设置 `[net]` 下的 `mode = serial`，在 `[port]` 中填写两个节点对应的 COM 口。串口参数为 `9600-8-N-1`。 |
 
-有线串口模式所需的依赖可用以下命令安装。Wi-Fi 和模拟模式使用 Python 标准库。
+有线串口模式所需的依赖可用以下命令安装。TCP 连接使用 Python 标准库。
 
 ```powershell
 python -m pip install -r code/host/requirements.txt
@@ -46,3 +47,31 @@ python -m pip install -r code/host/requirements.txt
 python code/host/netcheck.py --scan
 python code/host/netcheck.py --selftest
 ```
+
+## 独立运行模拟节点
+
+在仓库根目录运行以下命令，打开模拟节点窗口。可设置卡号、卡片状态和端口，再点 **启动模拟**。窗口会显示供上位机填写的两个地址。
+
+```powershell
+python code/simulator --gui
+```
+
+也可以在终端直接启动模拟节点。默认只监听本机的 `4101`（高频）和 `4102`（门禁）端口。
+
+```powershell
+python code/simulator
+```
+
+另开一个终端启动上位机并连接模拟节点。命令行参数临时覆盖节点地址，端口以模拟器实际显示为准。
+
+```powershell
+python code/host/start.py --tcp --hf-ip 127.0.0.1:4101 --lock-ip 127.0.0.1:4102 gui --real
+```
+
+启动模拟器时可用 `--uid` 指定 8 位十六进制卡号，默认卡号为 `6920C896`。加 `--card blank` 可复现「目标块不是值块」，加 `--card absent` 可模拟天线上无卡。
+
+```powershell
+python code/simulator --uid E9BBBE96 --card blank
+```
+
+默认模拟卡已初始化钱包，上位机台账中的登记仍通过「管理 → 读卡并写入」完成。按 Ctrl+C 停止模拟器，重新启动会重置模拟卡和门禁状态。

@@ -31,8 +31,12 @@ from __future__ import annotations
 import socket
 import time
 
-import lock_proto as lp
-import rfid_proto as rp
+if __package__:
+    from . import lock_proto as lp
+    from . import rfid_proto as rp
+else:
+    import lock_proto as lp
+    import rfid_proto as rp
 
 DEFAULT_PORT = 4001
 HEAD1 = rp.HEAD1
@@ -67,7 +71,7 @@ def fmt_addr(addr):
 # ----------------------------------------------------------- 高频 AA BB 帧切分
 def hf_frame_slice(buf):
     """
-    从字节流里切出一整条 AA BB 应答帧，返回 (start, end)；数据不够返回 None。
+    从字节流里切出一整条 AA BB 帧，返回 (start, end)；数据不够返回 None。
 
     长度字段按逃逸前的逻辑字节计；数据里等于 0xAA 的字节在传输时后面补一个
     0x00，因此要按逃逸规则逐个消费，不能用 4+length 直接定位帧尾。
@@ -102,7 +106,7 @@ def lock_request_end(buf):
     服务端用：从字节流里切一条 Modbus 请求，返回结束下标，不够返回 None。
 
     读（功能码 03）固定 8 字节；写（功能码 10）为 7 + 字节数 + 2 字节 CRC。
-    netcheck.py 的回环服务器用这个函数拆请求。
+    模拟节点的 TCP 服务用这个函数拆请求。
     """
     if len(buf) < 2:
         return None
