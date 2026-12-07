@@ -9,6 +9,8 @@ from tempfile import NamedTemporaryFile
 
 APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.ini"
+DATA_DIR = APP_DIR / "data"
+AUTH_PATH = DATA_DIR / "admin_auth.json"
 
 
 def save_connection(path, mode, hf, lock):
