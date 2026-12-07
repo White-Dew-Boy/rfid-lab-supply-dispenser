@@ -9,8 +9,8 @@
   串口回退：USB 转串口线，9600-8-N-1；烧固件与配置 WiFi 模块时必须用这条。
 
 图形界面
-  python start.py gui              打开窗口，默认连模拟节点（无硬件也能看）
-  python start.py gui --real       打开窗口并直连真机（按 config.ini 的连接方式）
+  python start.py gui              打开窗口，等待连接
+  python start.py gui --real       打开窗口并按配置连接节点
 
 命令行
   python start.py status           查看两个节点与流水状态
@@ -20,7 +20,7 @@
   python start.py hold --ms 800
   python start.py config           读门禁配置
   python start.py export --out 流水.csv
-  python start.py selftest         程序化点一遍界面，不需要鼠标
+  python start.py selftest --real  使用已配置的节点运行界面自测，会写卡和门禁配置
 
 临时覆盖连接参数（写在子命令前面）
   python start.py --serial status                    强制走串口
@@ -113,30 +113,32 @@ def conn_text(cfg):
     return "WiFi %s / %s" % (link.fmt_addr(cfg["hf_addr"]), link.fmt_addr(cfg["lock_addr"]))
 
 
-def open_service(cfg, sim=False):
-    """按配置打开模拟或真机链路。真机失败时异常原样抛给调用方。"""
+def open_service(cfg):
+    """按配置打开串口或 TCP 链路。"""
     ledger = db.Ledger(DB_PATH)
-    if sim:
-        s, card = svc.build_sim(ledger, balance=2000)
-        return s, ledger, card
     if cfg["mode"] == "serial":
         transport = svc.SerialTransport(cfg["port_hf"], cfg["port_lock"])
     else:
         transport = link.SocketTransport(cfg["hf_addr"], cfg["lock_addr"], cfg["timeout"])
-    transport.open()
-    return svc.Service(transport, ledger), ledger, None
+    try:
+        transport.open()
+    except OSError:
+        transport.close()
+        ledger.close()
+        raise
+    return svc.Service(transport, ledger)
 
 
 # ------------------------------------------------------------------ 子命令实现
 def cmd_status(args, cfg):
-    s, _, _ = open_service(cfg, sim=args.sim)
+    s = open_service(cfg)
     print("连接方式：%s" % conn_text(cfg))
     print(s.status_text())
     return 0
 
 
 def cmd_issue(args, cfg):
-    s, _, _ = open_service(cfg, sim=args.sim)
+    s = open_service(cfg)
     r = s.issue(args.name, args.staff, args.permission, 1,
                 db.yuan_to_cents(args.balance))
     print("发卡成功 %s 工号 %s 余额 %s" % (r["uid"], r["staff"], db.money(r["balance"])))
@@ -144,7 +146,7 @@ def cmd_issue(args, cfg):
 
 
 def cmd_borrow(args, cfg):
-    s, _, _ = open_service(cfg, sim=args.sim)
+    s = open_service(cfg)
     r = s.borrow(args.goods, SLAVE)
     print("借出 %s %s，余额 %s，开锁 %d ms"
           % (r["goods"], db.money(r["paid"]), db.money(r["balance"]), r["hold_ms"]))
@@ -152,14 +154,14 @@ def cmd_borrow(args, cfg):
 
 
 def cmd_recharge(args, cfg):
-    s, _, _ = open_service(cfg, sim=args.sim)
+    s = open_service(cfg)
     r = s.recharge(db.yuan_to_cents(args.amount), SLAVE)
     print("充值 %s，余额 %s" % (db.money(r["amount"]), db.money(r["balance"])))
     return 0
 
 
 def cmd_hold(args, cfg):
-    s, _, _ = open_service(cfg, sim=args.sim)
+    s = open_service(cfg)
     s.lock_set_hold(SLAVE, args.ms)
     conf = s.lock_config(SLAVE)
     print("开锁时长已改为 %d ms，当前配置 %d ms" % (args.ms, conf["hold_ms"]))
@@ -167,27 +169,10 @@ def cmd_hold(args, cfg):
 
 
 def cmd_config(args, cfg):
-    s, _, _ = open_service(cfg, sim=args.sim)
+    s = open_service(cfg)
     conf = s.lock_config(SLAVE)
     print("开锁时长 %d ms，累计开锁 %d 次，配置版本 %04X"
           % (conf["hold_ms"], conf["count"], conf["version"]))
-    return 0
-
-
-def cmd_sim(args, cfg):
-    s, ledger, card = open_service(cfg, sim=True)
-    print("== 模拟环境 ==")
-    print(s.status_text())
-    print("")
-    r = s.issue("张三", "20240101", permission=1, init_balance=2000)
-    print("发卡：%s 工号 %s 余额 %s" % (r["uid"], r["staff"], db.money(r["balance"])))
-    goods = ledger.list_goods()[0]
-    r = s.borrow(goods["id"], SLAVE)
-    print("领用：%s %s，余额 %s" % (r["goods"], db.money(r["paid"]), db.money(r["balance"])))
-    r = s.recharge(500, SLAVE)
-    print("充值：%s，余额 %s" % (db.money(r["amount"]), db.money(r["balance"])))
-    print("")
-    print(s.status_text())
     return 0
 
 
@@ -200,20 +185,19 @@ def cmd_export(args, cfg):
 
 def cmd_gui(args, cfg):
     import ui
-    app = ui.App(db_path=DB_PATH, slave=SLAVE, start_sim=not args.real, cfg=cfg)
+    app = ui.App(db_path=DB_PATH, slave=SLAVE, auto_connect=args.real, cfg=cfg)
     app.mainloop()
     return 0
 
 
 def cmd_selftest(args, cfg):
     import ui
-    return ui.selftest(DB_PATH, SLAVE, cfg, real=args.real)
+    return ui.selftest(DB_PATH, SLAVE, cfg)
 
 
 # ------------------------------------------------------------------ 参数解析
 def build_parser():
     p = argparse.ArgumentParser(description="RFID 实验室耗材领用机上位机")
-    p.add_argument("--sim", action="store_true", help="使用模拟节点，不碰串口与网络")
     p.add_argument("--serial", action="store_true", help="强制走 USB 转串口线")
     p.add_argument("--tcp", action="store_true", help="强制走 WiFi（TCP）")
     p.add_argument("--hf-ip", default=None, help="高频节点地址，形如 192.168.0.161:4001")
@@ -225,16 +209,16 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     q = sub.add_parser("gui", help="打开图形界面")
-    q.add_argument("--real", action="store_true", help="直接连真机，不先起模拟")
+    q.add_argument("--real", action="store_true", help="启动时直接连接已配置的节点")
     q.set_defaults(func=cmd_gui)
 
     q = sub.add_parser("selftest", help="程序化点一遍界面")
-    q.add_argument("--real", action="store_true", help="在真机上跑，不连模拟")
+    q.add_argument("--real", action="store_true", required=True,
+                   help="确认在已配置的节点上执行写卡和门禁测试")
     q.set_defaults(func=cmd_selftest)
 
     sub.add_parser("status", help="查看节点与流水状态").set_defaults(func=cmd_status)
     sub.add_parser("config", help="读门禁配置").set_defaults(func=cmd_config)
-    sub.add_parser("sim", help="模拟环境全流程").set_defaults(func=cmd_sim)
 
     q = sub.add_parser("issue", help="发卡")
     q.add_argument("--name", required=True)

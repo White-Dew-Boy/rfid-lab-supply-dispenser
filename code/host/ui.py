@@ -5,7 +5,6 @@
 只用标准库 tkinter。连接方式两选一：
   WiFi  走实验箱自带的 HLK-RM04 串口转 WiFi 模块（TCP 透传），默认方式
   串口  USB 转串口线，烧固件/配模块以及现场回退时用
-模拟模式用于无硬件排练与自测，与真机共用同一套业务代码。
 """
 
 import os
@@ -40,7 +39,7 @@ FONT_UI_MID = ("Microsoft YaHei UI", 11)
 
 
 class App(tk.Tk):
-    def __init__(self, db_path=None, slave=SLAVE, start_sim=True, cfg=None):
+    def __init__(self, db_path=None, slave=SLAVE, auto_connect=False, cfg=None):
         super().__init__()
         self.title("RFID 实验室耗材领用机")
         self.geometry("1020x680")
@@ -61,13 +60,17 @@ class App(tk.Tk):
             self.cfg.update(cfg)
         self.ledger = db.Ledger(db_path or DB_PATH)
         self.service = None
-        self.sim_card = None
+        self.node_buttons = []
         self.goods_index = {}
+        self.protocol("WM_DELETE_WINDOW", self.close)
 
         self._build_top()
         self._build_tabs()
-        self.attach(sim=start_sim)
         self.refresh_all()
+        if auto_connect:
+            self.attach()
+        else:
+            self.log("请填写节点地址或串口号，再点击「连真机」。")
 
     def _build_top(self):
         bar = ttk.Frame(self, padding=(10, 8))
@@ -89,10 +92,9 @@ class App(tk.Tk):
         self.lock_entry = ttk.Entry(bar, width=21)
         self.lock_entry.pack(side="left", padx=(4, 12))
 
-        ttk.Button(bar, text="连真机", command=lambda: self.attach(sim=False)).pack(side="left", padx=4)
-        ttk.Button(bar, text="用模拟", command=lambda: self.attach(sim=True)).pack(side="left", padx=4)
+        ttk.Button(bar, text="连真机", command=self.attach).pack(side="left", padx=4)
 
-        self.mode = ttk.Label(bar, text="")
+        self.mode = ttk.Label(bar, text="未连接")
         self.mode.pack(side="right")
 
         self._sync_conn_fields()
@@ -146,6 +148,11 @@ class App(tk.Tk):
         self._build_admin()
         self._build_ledger()
 
+    def _node_button(self, parent, text, command):
+        button = ttk.Button(parent, text=text, command=command, state="disabled")
+        self.node_buttons.append(button)
+        return button
+
     def _build_borrow(self):
         f = self.tab_borrow
 
@@ -160,8 +167,8 @@ class App(tk.Tk):
 
         row = ttk.Frame(card)
         row.pack(fill="x", pady=(8, 0))
-        ttk.Button(row, text="读卡", command=self.do_read_card).pack(side="left")
-        ttk.Button(row, text="刷新余额", command=self.do_refresh_balance).pack(side="left", padx=6)
+        self._node_button(row, "读卡", self.do_read_card).pack(side="left")
+        self._node_button(row, "刷新余额", self.do_refresh_balance).pack(side="left", padx=6)
 
         goods = ttk.LabelFrame(f, text="耗材", padding=10)
         goods.pack(fill="both", expand=True, pady=10)
@@ -174,12 +181,12 @@ class App(tk.Tk):
 
         act = ttk.Frame(goods)
         act.pack(fill="x", pady=(8, 0))
-        ttk.Button(act, text="领用并开锁", command=self.do_borrow).pack(side="left")
+        self._node_button(act, "领用并开锁", self.do_borrow).pack(side="left")
         ttk.Label(act, text="充值金额（元）").pack(side="left", padx=(20, 4))
         self.topup_amount = ttk.Entry(act, width=8)
         self.topup_amount.insert(0, "10")
         self.topup_amount.pack(side="left")
-        ttk.Button(act, text="充值", command=self.do_topup).pack(side="left", padx=6)
+        self._node_button(act, "充值", self.do_topup).pack(side="left", padx=6)
 
     def _build_admin(self):
         f = self.tab_admin
@@ -208,7 +215,7 @@ class App(tk.Tk):
         self.issue_perm.current(0)
         self.issue_perm.grid(row=0, column=7, padx=(4, 0))
 
-        ttk.Button(issue, text="读卡并写入", command=self.do_issue).pack(anchor="w", pady=(8, 0))
+        self._node_button(issue, "读卡并写入", self.do_issue).pack(anchor="w", pady=(8, 0))
 
         gate = ttk.LabelFrame(f, text="门禁", padding=10)
         gate.pack(fill="x", pady=10)
@@ -220,9 +227,9 @@ class App(tk.Tk):
         self.hold_ms = ttk.Entry(row, width=8)
         self.hold_ms.insert(0, "2000")
         self.hold_ms.pack(side="left", padx=(4, 12))
-        ttk.Button(row, text="写入", command=self.do_set_hold).pack(side="left")
-        ttk.Button(row, text="读配置", command=self.refresh_gate).pack(side="left", padx=6)
-        ttk.Button(row, text="开锁计数清零", command=self.do_clear_count).pack(side="left", padx=6)
+        self._node_button(row, "写入", self.do_set_hold).pack(side="left")
+        self._node_button(row, "读配置", self.refresh_gate).pack(side="left", padx=6)
+        self._node_button(row, "开锁计数清零", self.do_clear_count).pack(side="left", padx=6)
 
         cards = ttk.LabelFrame(f, text="卡台账", padding=10)
         cards.pack(fill="both", expand=True)
@@ -256,28 +263,44 @@ class App(tk.Tk):
         self.ledger_tree.pack(fill="both", expand=True, pady=(6, 0))
 
     # ------------------------------------------------------------ 连接
-    def attach(self, sim):
+    def _close_transport(self):
         if self.service is not None:
-            try:
-                self.service.t.close()
-            except Exception:
-                pass
+            service, self.service = self.service, None
+            service.t.close()
 
-        if sim:
-            self.service, self.sim_card = svc.build_sim(self.ledger, balance=2000)
-            self.mode.config(text="模拟节点")
-        else:
-            try:
-                self.service = svc.Service(self.build_transport(), self.ledger)
-                self.service.t.open()
-                self.mode.config(text="真机 %s" % self.service.t.name)
-            except Exception as exc:
-                title = "WiFi 连接失败" if self.is_wifi() else "串口打开失败"
-                messagebox.showerror(title, str(exc))
-                self.service, self.sim_card = svc.build_sim(self.ledger, balance=2000)
-                self.mode.config(text="模拟节点（真机失败）")
+    def attach(self):
+        self._close_transport()
+        self.mode.config(text="未连接")
+        self.card_uid.config(text="未读卡")
+        self.card_info.config(text="")
+        self.card_balance.config(text="")
+        self.refresh_gate()
+        for button in self.node_buttons:
+            button.state(["disabled"])
 
+        transport = None
+        try:
+            transport = self.build_transport()
+            transport.open()
+        except (OSError, ValueError, ImportError) as exc:
+            if transport is not None:
+                transport.close()
+            title = "WiFi 连接失败" if self.is_wifi() else "串口打开失败"
+            self.log(f"{title}：{exc}")
+            messagebox.showerror(title, str(exc), parent=self)
+            return
+
+        self.service = svc.Service(transport, self.ledger)
+        self.mode.config(text="已连接 %s" % transport.name)
+        for button in self.node_buttons:
+            button.state(["!disabled"])
         self.log(self.service.status_text())
+        self.refresh_gate()
+
+    def close(self):
+        self._close_transport()
+        self.ledger.close()
+        self.destroy()
 
     def log(self, text):
         self.status.delete("1.0", "end")
@@ -305,6 +328,9 @@ class App(tk.Tk):
                 "是" if c["enabled"] else "否"))
 
     def refresh_gate(self):
+        if self.service is None:
+            self.gate_info.config(text="门禁未连接")
+            return
         try:
             cfg = self.service.lock_config(self.slave)
             self.gate_info.config(text="开锁时长 %d ms，累计开锁 %d 次，配置版本 %04X"
@@ -440,17 +466,21 @@ class App(tk.Tk):
         self.log("已导出 %d 条到 %s" % (n, path))
 
 
-def selftest(db_path, slave, cfg=None, real=False):
+def selftest(db_path, slave, cfg=None):
     """程序化点一遍界面，全部动作走真实回调，不需要鼠标。
 
-    真机模式下需要两个节点已上电、PC 已连上节点 WiFi（或串口已接好）。
+    使用配置中的 TCP 或串口节点，会写入卡片和门禁配置。
     """
     cases = []
 
     def check(name, cond, detail=""):
         cases.append((name, bool(cond), detail))
 
-    app = App(db_path=db_path, slave=slave, start_sim=not real, cfg=cfg)
+    app = App(db_path=db_path, slave=slave, auto_connect=True, cfg=cfg)
+    if app.service is None:
+        app.close()
+        print("节点连接失败，无法运行界面自测")
+        return 1
     app.update()
     try:
         check("窗口创建", app.winfo_exists() == 1)
@@ -461,8 +491,6 @@ def selftest(db_path, slave, cfg=None, real=False):
 
         mode = app.mode.cget("text")
         check("连接模式", bool(mode), mode)
-        if real and "真机" not in mode:
-            check("真机连接成功", False, mode)
 
         app.issue_name.delete(0, "end")
         app.issue_name.insert(0, "李四")
@@ -525,11 +553,7 @@ def selftest(db_path, slave, cfg=None, real=False):
     except Exception as exc:
         check("执行过程未抛异常", False, "%s: %s" % (type(exc).__name__, exc))
     finally:
-        try:
-            app.service.t.close()
-        except Exception:
-            pass
-        app.destroy()
+        app.close()
 
     passed = 0
     for name, ok, detail in cases:

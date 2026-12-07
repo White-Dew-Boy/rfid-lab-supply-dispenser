@@ -22,7 +22,7 @@
 
 ## 运行上位机
 
-在仓库根目录运行以下命令。图形界面需要带 Tkinter 和 Tcl/Tk 的 Python 3。窗口默认进入内置模拟模式，也可连接独立模拟节点。
+在仓库根目录运行以下命令。图形界面需要带 Tkinter 和 Tcl/Tk 的 Python 3。窗口启动后等待连接节点。
 
 ```powershell
 python code/host/start.py gui

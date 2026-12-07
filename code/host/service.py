@@ -3,8 +3,7 @@
 业务层：把两个节点、本地库与界面串起来
 
 一层一件事
-  Transport  只管字节收发，三种实现：模拟（内存）、串口（USB 转串口线）、
-             WiFi（节点自带的 HLK-RM04，TCP 透传，见 link.SocketTransport）
+  Transport  只管字节收发，支持串口（USB 转串口线）和 WiFi（TCP 透传）
   Service    只管业务动作：读卡、扣款开锁、充值、发卡、改配置
   UI / CLI   只管呈现
 
@@ -12,37 +11,10 @@
 这一点与实训 4 的差别在于顺序被判据约束，不再是两条互不相关的指令。
 """
 
-from pathlib import Path
-import sys
 import time
 
 import lock_proto as lp
 import rfid_proto as rp
-if not getattr(sys, "frozen", False):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from simulator import nodes as sim
-
-
-class SimTransport:
-    """内存传输，用来在无硬件时跑通全流程。"""
-
-    def __init__(self, hf, lock):
-        self.hf = hf
-        self.lock = lock
-        self.name = "模拟"
-
-    def open(self):
-        return True
-
-    def close(self):
-        return True
-
-    def xfer_hf(self, frame):
-        return self.hf.handle(frame)
-
-    def xfer_lock(self, frame):
-        return self.lock.handle(frame)
 
 
 class SerialTransport:
@@ -299,14 +271,3 @@ class Service:
         out.append("流水：共 %d 条，成功 %d，失败 %d，累计消费 %d 分"
                    % (s["total"], s["ok"], s["fail"], s["spent"]))
         return "\n".join(out)
-
-
-def build_sim(ledger, balance=2000):
-    """构造一套模拟环境，供自测与演示排练使用。"""
-    uid = bytes([0x69, 0x20, 0xC8, 0x96])
-    card = sim.MifareCard(uid, balance=balance)
-    hf = sim.HfNode()
-    hf.insert(card)
-    hf.place(uid)
-    lock = sim.LockNode(slave=0x0C)
-    return Service(SimTransport(hf, lock), ledger), card
