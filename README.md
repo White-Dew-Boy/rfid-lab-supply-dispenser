@@ -25,7 +25,7 @@
 在仓库根目录运行以下命令。图形界面需要带 Tkinter 和 Tcl/Tk 的 Python 3。窗口启动后等待连接节点。
 
 ```powershell
-python code/host/start.py gui
+python code/host gui
 ```
 
 连接真机时，编辑 [config.ini](code/host/config.ini)，启动程序后点 **连真机**。
@@ -65,7 +65,7 @@ python code/simulator
 另开一个终端启动上位机并连接模拟节点。命令行参数临时覆盖节点地址，端口以模拟器实际显示为准。
 
 ```powershell
-python code/host/start.py --tcp --hf-ip 127.0.0.1:4101 --lock-ip 127.0.0.1:4102 gui --real
+python code/host --tcp --hf-ip 127.0.0.1:4101 --lock-ip 127.0.0.1:4102 gui --real
 ```
 
 启动模拟器时可用 `--uid` 指定 8 位十六进制卡号，默认卡号为 `6920C896`。加 `--card blank` 可复现「目标块不是值块」，加 `--card absent` 可模拟天线上无卡。
