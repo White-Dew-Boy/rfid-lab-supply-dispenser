@@ -28,7 +28,7 @@
 python code/host gui
 ```
 
-连接真机时，编辑 [config.ini](code/host/config.ini)，启动程序后点 **连真机**。
+在窗口里填写节点地址或串口号，再点 **连接**。高频和门禁节点都返回有效应答后，程序将本次参数保存到 [config.ini](code/host/config.ini)，下次启动时会自动填入。要修改地址，先点 **断开**。
 
 | 连接方式 | 设置 |
 | --- | --- |

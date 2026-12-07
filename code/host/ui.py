@@ -7,8 +7,11 @@
   串口  USB 转串口线，烧固件/配模块以及现场回退时用
 """
 
+from concurrent.futures import Future
 import os
 import sys
+from threading import Thread
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
@@ -19,6 +22,7 @@ import db
 import link
 import service as svc
 import rfid_proto as rp
+from connection_config import CONFIG_PATH, save_connection
 
 DEFAULT_CFG = {
     "mode": "wifi",
@@ -38,8 +42,39 @@ FONT_UI_BIG = ("Microsoft YaHei UI", 13)
 FONT_UI_MID = ("Microsoft YaHei UI", 11)
 
 
+def _open_and_probe(transport, slave, future):
+    """在后台打开链路并检查两个节点，只将结果交回界面。"""
+    if not future.set_running_or_notify_cancel():
+        return
+    phase = "打开传输链路"
+    try:
+        transport.open()
+        service = svc.Service(transport, None)
+        phase = "高频节点"
+        card_present = service.ping_hf()
+        phase = "门禁节点"
+        gate = service.lock_config(slave, tries=1)
+    except Exception as exc:
+        try:
+            transport.close()
+        except OSError:
+            pass
+        future.set_exception(svc.ServiceError(f"{phase}：{exc}"))
+    else:
+        future.set_result((transport, card_present, gate))
+
+
+def _close_unused_connection(future):
+    if not future.cancelled() and future.exception() is None:
+        try:
+            future.result()[0].close()
+        except OSError:
+            pass
+
+
 class App(tk.Tk):
-    def __init__(self, db_path=None, slave=SLAVE, auto_connect=False, cfg=None):
+    def __init__(self, db_path=None, slave=SLAVE, auto_connect=False, cfg=None,
+                 config_path=CONFIG_PATH):
         super().__init__()
         self.title("RFID 实验室耗材领用机")
         self.geometry("1020x680")
@@ -55,11 +90,14 @@ class App(tk.Tk):
         style.configure("Treeview.Heading", font=FONT_UI)
 
         self.slave = slave
+        self.config_path = config_path
         self.cfg = dict(DEFAULT_CFG)
         if cfg:
             self.cfg.update(cfg)
         self.ledger = db.Ledger(db_path or DB_PATH)
         self.service = None
+        self.connection_future = None
+        self.connection_poll = None
         self.node_buttons = []
         self.goods_index = {}
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -70,7 +108,7 @@ class App(tk.Tk):
         if auto_connect:
             self.attach()
         else:
-            self.log("请填写节点地址或串口号，再点击「连真机」。")
+            self.log("请填写节点地址或串口号，再点击「连接」。")
 
     def _build_top(self):
         bar = ttk.Frame(self, padding=(10, 8))
@@ -92,10 +130,8 @@ class App(tk.Tk):
         self.lock_entry = ttk.Entry(bar, width=21)
         self.lock_entry.pack(side="left", padx=(4, 12))
 
-        ttk.Button(bar, text="连真机", command=self.attach).pack(side="left", padx=4)
-
-        self.mode = ttk.Label(bar, text="未连接")
-        self.mode.pack(side="right")
+        self.connection_button = ttk.Button(bar, text="连接", command=self.toggle_connection)
+        self.connection_button.pack(side="left", padx=4)
 
         self._sync_conn_fields()
 
@@ -268,36 +304,93 @@ class App(tk.Tk):
             service, self.service = self.service, None
             service.t.close()
 
+    def _set_connection_state(self, connected, connecting=False):
+        label = "连接中…" if connecting else "断开" if connected else "连接"
+        self.connection_button.config(text=label, state="disabled" if connecting else "normal")
+        locked = connected or connecting
+        self.conn_mode.config(state="disabled" if locked else "readonly")
+        state = "disabled" if locked else "normal"
+        self.hf_entry.config(state=state)
+        self.lock_entry.config(state=state)
+        for button in self.node_buttons:
+            button.state(["!disabled" if connected else "disabled"])
+
+    def toggle_connection(self):
+        if self.service is None:
+            self.attach()
+        else:
+            self.disconnect()
+
     def attach(self):
-        self._close_transport()
-        self.mode.config(text="未连接")
+        if self.service is not None or self.connection_future is not None:
+            return
+        mode = "wifi" if self.is_wifi() else "serial"
+        try:
+            transport = self.build_transport()
+        except ValueError as exc:
+            self.log(f"连接失败：{exc}")
+            return
+
+        self.connection_future = Future()
+        self._set_connection_state(False, connecting=True)
+        self.log("连接中，正在检查高频节点和门禁节点…")
+        Thread(
+            target=_open_and_probe,
+            args=(transport, self.slave, self.connection_future),
+            daemon=True,
+        ).start()
+        self.connection_poll = self.after(50, self._finish_connection, mode)
+
+    def _finish_connection(self, mode):
+        future = self.connection_future
+        if not future.done():
+            self.connection_poll = self.after(50, self._finish_connection, mode)
+            return
+
+        self.connection_future = self.connection_poll = None
+        try:
+            transport, card_present, gate = future.result()
+        except svc.ServiceError as exc:
+            self._set_connection_state(False)
+            self.log(f"连接失败：{exc}")
+            return
+
+        self.service = svc.Service(transport, self.ledger)
+        self._set_connection_state(False)
+        if mode == "wifi":
+            self.cfg.update(mode=mode, hf_addr=transport.hf_addr, lock_addr=transport.lock_addr)
+        else:
+            self.cfg.update(mode=mode, port_hf=transport.port_hf, port_lock=transport.port_lock)
+        self._sync_conn_fields()
+        self._set_connection_state(True)
+
+        warning = ""
+        try:
+            save_connection(self.config_path, mode, self.hf_entry.get(), self.lock_entry.get())
+        except (OSError, UnicodeError) as exc:
+            warning = f"连接配置保存失败：{exc}\n"
+        hf_status = "在线" if card_present else "在线，未检测到卡片"
+        self.log(warning + f"高频节点：{hf_status}\n门禁节点：在线")
+        self._show_gate_config(gate)
+
+    def disconnect(self):
+        message = "已断开连接"
+        try:
+            self._close_transport()
+        except OSError as exc:
+            message = f"关闭连接时出错：{exc}"
+        self._set_connection_state(False)
         self.card_uid.config(text="未读卡")
         self.card_info.config(text="")
         self.card_balance.config(text="")
         self.refresh_gate()
-        for button in self.node_buttons:
-            button.state(["disabled"])
-
-        transport = None
-        try:
-            transport = self.build_transport()
-            transport.open()
-        except (OSError, ValueError, ImportError) as exc:
-            if transport is not None:
-                transport.close()
-            title = "WiFi 连接失败" if self.is_wifi() else "串口打开失败"
-            self.log(f"{title}：{exc}")
-            messagebox.showerror(title, str(exc), parent=self)
-            return
-
-        self.service = svc.Service(transport, self.ledger)
-        self.mode.config(text="已连接 %s" % transport.name)
-        for button in self.node_buttons:
-            button.state(["!disabled"])
-        self.log(self.service.status_text())
-        self.refresh_gate()
+        self.log(message)
 
     def close(self):
+        if self.connection_future is not None:
+            self.after_cancel(self.connection_poll)
+            self.connection_future.add_done_callback(_close_unused_connection)
+            self.connection_future.cancel()
         self._close_transport()
         self.ledger.close()
         self.destroy()
@@ -333,10 +426,14 @@ class App(tk.Tk):
             return
         try:
             cfg = self.service.lock_config(self.slave)
-            self.gate_info.config(text="开锁时长 %d ms，累计开锁 %d 次，配置版本 %04X"
-                                  % (cfg["hold_ms"], cfg["count"], cfg["version"]))
         except Exception as exc:
             self.gate_info.config(text="门禁读取失败：%s" % exc)
+        else:
+            self._show_gate_config(cfg)
+
+    def _show_gate_config(self, cfg):
+        self.gate_info.config(text="开锁时长 %d ms，累计开锁 %d 次，配置版本 %04X"
+                              % (cfg["hold_ms"], cfg["count"], cfg["version"]))
 
     def refresh_ledger(self):
         self.ledger_tree.delete(*self.ledger_tree.get_children())
@@ -466,7 +563,7 @@ class App(tk.Tk):
         self.log("已导出 %d 条到 %s" % (n, path))
 
 
-def selftest(db_path, slave, cfg=None):
+def selftest(db_path, slave, cfg=None, config_path=CONFIG_PATH):
     """程序化点一遍界面，全部动作走真实回调，不需要鼠标。
 
     使用配置中的 TCP 或串口节点，会写入卡片和门禁配置。
@@ -476,7 +573,10 @@ def selftest(db_path, slave, cfg=None):
     def check(name, cond, detail=""):
         cases.append((name, bool(cond), detail))
 
-    app = App(db_path=db_path, slave=slave, auto_connect=True, cfg=cfg)
+    app = App(db_path=db_path, slave=slave, auto_connect=True, cfg=cfg, config_path=config_path)
+    while app.connection_future is not None:
+        app.update()
+        time.sleep(0.01)
     if app.service is None:
         app.close()
         print("节点连接失败，无法运行界面自测")
@@ -489,8 +589,7 @@ def selftest(db_path, slave, cfg=None):
         check("耗材列表非空", len(app.goods_tree.get_children()) > 0,
               "%d 行" % len(app.goods_tree.get_children()))
 
-        mode = app.mode.cget("text")
-        check("连接模式", bool(mode), mode)
+        check("连接按钮切换", app.connection_button.cget("text") == "断开")
 
         app.issue_name.delete(0, "end")
         app.issue_name.insert(0, "李四")

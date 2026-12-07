@@ -77,10 +77,20 @@ class Service:
         self.current = None
 
     # ---------------------------------------------------------------- 卡与节点
-    def ping_hf(self):
+    def _request_card(self):
         r = self.t.xfer_hf(rp.build(rp.CMD_REQUEST, bytes([0x52])))
-        cmd, st, data, _ = rp.parse(r)
-        return st == 0
+        cmd, status, _, _ = rp.parse(r)
+        if cmd != rp.CMD_REQUEST:
+            raise ServiceError("寻卡应答的命令码不匹配")
+        return status
+
+    def ping_hf(self):
+        status = self._request_card()
+        if status in (13, 20):  # 无卡或寻卡失败，应答本身有效。
+            return False
+        if status != 0:
+            raise ServiceError(rp.fault_text(status))
+        return True
 
     def read_uid(self):
         """
@@ -89,8 +99,7 @@ class Service:
         选卡必须做：卡片只有收到含自身 UID 的 SELECT 后进入激活状态，
         此后才接受认证与读写。缺这一步认证会返回 FAULT22。
         """
-        r = self.t.xfer_hf(rp.build(rp.CMD_REQUEST, bytes([0x52])))
-        cmd, st, data, _ = rp.parse(r)
+        st = self._request_card()
         if st != 0:
             raise ServiceError("寻卡失败：%s" % rp.fault_text(st))
 
@@ -162,17 +171,20 @@ class Service:
         此间到达的帧不被处理，因此单次超时属正常，重发即可。
         """
         last = None
-        for _ in range(tries):
+        for attempt in range(tries):
             r = self.t.xfer_lock(frame)
             try:
                 return lp.parse_response(r, expect_slave=slave)
             except ValueError as exc:
                 last = exc
-                time.sleep(0.8)
+                if attempt + 1 < tries:
+                    time.sleep(0.8)
         raise last
 
-    def lock_config(self, slave):
-        s, f, data = self._lock_xfer(lp.build_read(slave, 0x0080, 3), slave)
+    def lock_config(self, slave, tries=3):
+        _, function, data = self._lock_xfer(lp.build_read(slave, 0x0080, 3), slave, tries=tries)
+        if function != 0x03 or len(data) != 6:
+            raise ServiceError("门禁配置应答的功能码或数据长度不匹配")
         vals = lp.regs_from_bytes(data)
         return {"hold_ms": vals[0], "count": vals[1], "version": vals[2]}
 
@@ -259,7 +271,7 @@ class Service:
     def status_text(self):
         out = ["传输：%s" % self.t.name]
         try:
-            out.append("高频节点：%s" % ("在线" if self.ping_hf() else "寻卡无响应"))
+            out.append("高频节点：%s" % ("在线" if self.ping_hf() else "在线，未检测到卡片"))
         except Exception as exc:
             out.append("高频节点：异常 %s" % exc)
         try:

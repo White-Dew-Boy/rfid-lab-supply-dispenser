@@ -36,14 +36,13 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else HERE
 
 import db
 import link
 import service as svc
+from connection_config import APP_DIR, CONFIG_PATH as CONF_PATH
 
 DB_PATH = os.path.join(APP_DIR, "data", "ledger.db")
-CONF_PATH = os.path.join(APP_DIR, "config.ini")
 SLAVE = 0x0C
 
 DEFAULT_CFG = {
@@ -185,14 +184,15 @@ def cmd_export(args, cfg):
 
 def cmd_gui(args, cfg):
     import ui
-    app = ui.App(db_path=DB_PATH, slave=SLAVE, auto_connect=args.real, cfg=cfg)
+    app = ui.App(db_path=DB_PATH, slave=SLAVE, auto_connect=args.real, cfg=cfg,
+                 config_path=CONF_PATH)
     app.mainloop()
     return 0
 
 
 def cmd_selftest(args, cfg):
     import ui
-    return ui.selftest(DB_PATH, SLAVE, cfg)
+    return ui.selftest(DB_PATH, SLAVE, cfg, config_path=CONF_PATH)
 
 
 # ------------------------------------------------------------------ 参数解析
