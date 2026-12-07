@@ -2,6 +2,7 @@
 /archive/
 /release/
 /code/host/data/
+/code/host/config.ini
 
 # Python 和 IDE
 .venv/
