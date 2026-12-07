@@ -8,6 +8,7 @@
 - 按预设单价扣款并开锁，余额不足时拒绝领用。
 - 读取和设置开锁时长，查询及清零开锁次数。
 - 使用 SQLite 保存卡片、耗材目录和流水，支持导出 CSV。
+- 管理员登录后可发卡、充值、管理卡台账和业务流水，管理操作保留审计记录。
 
 ## 仓库结构
 
@@ -18,7 +19,7 @@
 | [code/firmware/hf_node](code/firmware/hf_node/) | 3 号高频读卡节点的 Keil C51 工程 |
 | [code/firmware/lock_node](code/firmware/lock_node/) | 12 号门禁节点的 Keil C51 工程，通过 Modbus RTU 控制继电器 |
 | [code/tools](code/tools/) | 串口调试和固件维护脚本 |
-| [docs](docs/) | [课程设计报告](docs/RFID课程设计报告.md)、[设计计划](docs/课程设计计划.md)、[帧格式表](docs/帧格式表.md)和[课堂测试清单](docs/课堂测试清单.md) |
+| [docs](docs/) | [课程设计报告](docs/RFID课程设计报告.md)、[设计计划](docs/课程设计计划.md)、[上位机权限设计](docs/设计-1.md)、[帧格式表](docs/帧格式表.md)和[课堂测试清单](docs/课堂测试清单.md) |
 
 ## 运行上位机
 
@@ -41,11 +42,20 @@ python code/host gui
 python -m pip install -r code/host/requirements.txt
 ```
 
-首次运行时，程序会在 `code/host/data/` 下创建本地台账。联调时可以用以下命令查看生效的网络配置，或运行本机 TCP 模拟自测。
+首次运行时，程序会在 `code/host/data/` 下创建本地台账。上位机默认进入普通模式，可刷卡查询余额和领用。首次使用管理功能前，在仓库根目录运行以下命令，按提示设置密码，再用窗口中的 **管理员登录** 进入管理模式。
+
+```powershell
+python code/host admin-init --user admin
+```
+
+管理员可以在 **卡台账** 删除选中的卡登记，也可以在 **流水 → 业务流水** 删除选中的流水。删除卡登记时有待核对的写入需先完成核对。删除流水会更新列表、汇总和之后的 CSV 导出。两种删除都只操作本地台账，卡内余额不会变化，管理审计会记录操作。
+
+联调时可查看生效的网络配置，或运行使用临时台账的模拟自测。
 
 ```powershell
 python code/host/netcheck.py --scan
 python code/host/netcheck.py --selftest
+python code/host selftest
 ```
 
 ## 独立运行模拟节点
@@ -68,10 +78,10 @@ python code/simulator
 python code/host --tcp --hf-ip 127.0.0.1:4101 --lock-ip 127.0.0.1:4102 gui --real
 ```
 
-启动模拟器时可用 `--uid` 指定 8 位十六进制卡号，默认卡号为 `6920C896`。加 `--card blank` 可复现「目标块不是值块」，加 `--card absent` 可模拟天线上无卡。
+启动模拟器时可用 `--uid` 指定 8 位十六进制卡号，默认卡号为 `6920C896`。加 `--card blank` 可用钱包未初始化的卡测试首次发卡，加 `--card absent` 可模拟天线上无卡。
 
 ```powershell
 python code/simulator --uid E9BBBE96 --card blank
 ```
 
-默认模拟卡已初始化钱包，上位机台账中的登记仍通过「管理 → 读卡并写入」完成。按 Ctrl+C 停止模拟器，重新启动会重置模拟卡和门禁状态。
+默认模拟卡已有 20 元钱包。管理员登录后，在 **管理** 页的发卡区预读卡号，填写持卡人信息和初始金额，再确认发卡。重新启动模拟器会重置模拟卡和门禁状态，本地台账仍保留已登记的 UID。
