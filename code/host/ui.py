@@ -283,11 +283,11 @@ class App(tk.Tk):
 
         goods = ttk.LabelFrame(f, text="耗材", padding=10)
         goods.pack(fill="both", expand=True, pady=10)
-        self.goods_tree = ttk.Treeview(goods, columns=("price",), show="tree headings", height=6)
-        self.goods_tree.heading("#0", text="名称")
-        self.goods_tree.heading("price", text="单价")
-        self.goods_tree.column("#0", width=420)
-        self.goods_tree.column("price", width=120, anchor="e")
+        self.goods_tree = ttk.Treeview(goods, columns=("name", "price"), show="headings", height=6)
+        self.goods_tree.heading("name", text="名称", anchor="center")
+        self.goods_tree.heading("price", text="单价", anchor="center")
+        self.goods_tree.column("name", width=420, anchor="center")
+        self.goods_tree.column("price", width=120, anchor="center")
         self.goods_tree.pack(fill="both", expand=True)
 
         act = ttk.Frame(goods)
@@ -698,7 +698,7 @@ class App(tk.Tk):
         self.goods_tree.delete(*self.goods_tree.get_children())
         self.goods_index.clear()
         for g in self.ledger.list_goods():
-            iid = self.goods_tree.insert("", "end", text=g["name"], values=(money(g["price"]),))
+            iid = self.goods_tree.insert("", "end", values=(g["name"], money(g["price"])))
             self.goods_index[iid] = g["id"]
 
     def refresh_cards(self):
