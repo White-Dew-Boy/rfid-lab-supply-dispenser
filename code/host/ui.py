@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-图形界面：三页签，借还、管理、流水
+实验室耗材自助领用终端的图形界面。
 
-默认只显示「借还」。管理员在本机账号登录后才显示「管理」和「流水」。
+默认只显示「耗材领用」。管理员登录后显示终端管理、领用卡和操作记录。
 充值、发卡、卡片启停、门禁写操作、完整台账和导出都由服务层再次校验会话。
 """
 
@@ -42,6 +42,32 @@ FONT_UI = ("Microsoft YaHei UI", 10)
 FONT_UI_BIG = ("Microsoft YaHei UI", 13)
 FONT_UI_MID = ("Microsoft YaHei UI", 11)
 
+ACTION_LABELS = {
+    "borrow": "耗材领用",
+    "issue": "发放领用卡",
+    "topup": "领用卡充值",
+    "login": "管理员登录",
+    "logout": "退出管理",
+    "enable_card": "启用领用卡",
+    "disable_card": "停用领用卡",
+    "delete_card": "删除卡登记",
+    "delete_ledger": "删除业务记录",
+    "set_hold": "设置开锁时长",
+    "reset_count": "开柜次数清零",
+    "manual_open": "手动开柜",
+    "export": "导出业务记录",
+    "reconcile": "核对操作结果",
+}
+AUDIT_STATUS_LABELS = {
+    "pending": "待处理",
+    "unknown": "待核对",
+    "success": "成功",
+    "failed": "失败",
+    "denied": "已拒绝",
+    "reconciled": "已核对",
+}
+UNINITIALIZED_BALANCE = "领用卡余额未初始化"
+
 
 def _open_and_probe(transport, slave, future):
     """在后台打开链路并检查两个节点，只将结果交回界面。"""
@@ -51,9 +77,9 @@ def _open_and_probe(transport, slave, future):
     try:
         transport.open()
         service = svc.Service(transport, None)
-        phase = "高频节点"
+        phase = "读卡器"
         card_present = service.ping_hf()
-        phase = "门禁节点"
+        phase = "耗材柜门锁"
         gate = service.lock_config(slave, tries=1)
     except Exception as exc:
         try:
@@ -78,18 +104,31 @@ def _audit_detail(text):
     try:
         data = json.loads(text)
     except (TypeError, ValueError):
-        return text
+        return _display_detail(text)
     if not isinstance(data, dict):
-        return text
+        return _display_detail(text)
     parts = []
     message = data.get("message", "")
     if message:
-        parts.append(message)
+        parts.append(_display_detail(message))
     if data.get("name"):
         parts.append("姓名 %s" % data["name"])
     if data.get("staff"):
-        parts.append("工号 %s" % data["staff"])
-    return "，".join(parts) or text
+        parts.append("学工号 %s" % data["staff"])
+    return "，".join(parts) if parts else _display_detail(text)
+
+
+def _display_detail(text):
+    """将服务层提示和历史记录中的技术用语转换成界面文案。"""
+    return (str(text)
+            .replace("回读钱包", "复核卡内余额")
+            .replace("读钱包", "读取卡内余额")
+            .replace("钱包已写入", "卡内余额已更新")
+            .replace("钱包余额", "卡内余额")
+            .replace("钱包未初始化", UNINITIALIZED_BALANCE)
+            .replace("目标块不是值块", "领用卡余额区未初始化或损坏")
+            .replace("块 5", "领用卡资料")
+            .replace("商品 ", "耗材 "))
 
 
 def _guarded(method):
@@ -111,7 +150,7 @@ class App(tk.Tk):
     def __init__(self, db_path=None, slave=SLAVE, auto_connect=False, cfg=None,
                  config_path=CONFIG_PATH, auth_path=AUTH_PATH):
         super().__init__()
-        self.title("RFID 实验室耗材领用机")
+        self.title("实验室耗材自助领用机")
         self.geometry("1020x680")
         self.minsize(940, 620)
 
@@ -183,11 +222,11 @@ class App(tk.Tk):
         self.conn_mode.bind("<<ComboboxSelected>>",
                             lambda _event: self._sync_conn_fields())
 
-        ttk.Label(bar, text="高频").pack(side="left")
+        ttk.Label(bar, text="读卡器").pack(side="left")
         self.hf_entry = ttk.Entry(bar, width=21)
         self.hf_entry.pack(side="left", padx=(4, 12))
 
-        ttk.Label(bar, text="门禁").pack(side="left")
+        ttk.Label(bar, text="柜门锁").pack(side="left")
         self.lock_entry = ttk.Entry(bar, width=21)
         self.lock_entry.pack(side="left", padx=(4, 12))
 
@@ -203,7 +242,7 @@ class App(tk.Tk):
 
         self._sync_conn_fields()
 
-        self.status = tk.Text(self, height=4, wrap="none")
+        self.status = tk.Text(self, height=4, wrap="word")
         self.status.pack(fill="x", padx=10)
 
     # ------------------------------------------------------------ 连接参数
@@ -244,10 +283,10 @@ class App(tk.Tk):
         self.tab_admin = ttk.Frame(nb, padding=10)
         self.tab_cards = ttk.Frame(nb, padding=10)
         self.tab_ledger = ttk.Frame(nb, padding=10)
-        nb.add(self.tab_borrow, text="借还")
-        nb.add(self.tab_admin, text="管理")
-        nb.add(self.tab_cards, text="卡台账")
-        nb.add(self.tab_ledger, text="流水")
+        nb.add(self.tab_borrow, text="耗材领用")
+        nb.add(self.tab_admin, text="终端管理")
+        nb.add(self.tab_cards, text="领用卡管理")
+        nb.add(self.tab_ledger, text="操作记录")
         self.nb = nb
 
         self._build_borrow()
@@ -267,9 +306,9 @@ class App(tk.Tk):
     def _build_borrow(self):
         f = self.tab_borrow
 
-        card = ttk.LabelFrame(f, text="当前卡", padding=10)
+        card = ttk.LabelFrame(f, text="领用卡", padding=10)
         card.pack(fill="x")
-        self.card_uid = ttk.Label(card, text="未读卡", font=FONT_UI_BIG)
+        self.card_uid = ttk.Label(card, text="请将领用卡放在读卡区", font=FONT_UI_BIG)
         self.card_uid.pack(anchor="w")
         self.card_info = ttk.Label(card, text="")
         self.card_info.pack(anchor="w")
@@ -278,13 +317,13 @@ class App(tk.Tk):
 
         row = ttk.Frame(card)
         row.pack(fill="x", pady=(8, 0))
-        self._node_button(row, "读卡", self.do_read_card).pack(side="left")
+        self._node_button(row, "读取领用卡", self.do_read_card).pack(side="left")
         self._node_button(row, "刷新余额", self.do_refresh_balance).pack(side="left", padx=6)
 
-        goods = ttk.LabelFrame(f, text="耗材", padding=10)
+        goods = ttk.LabelFrame(f, text="耗材清单", padding=10)
         goods.pack(fill="both", expand=True, pady=10)
         self.goods_tree = ttk.Treeview(goods, columns=("name", "price"), show="headings", height=6)
-        self.goods_tree.heading("name", text="名称", anchor="center")
+        self.goods_tree.heading("name", text="耗材名称", anchor="center")
         self.goods_tree.heading("price", text="单价", anchor="center")
         self.goods_tree.column("name", width=420, anchor="center")
         self.goods_tree.column("price", width=120, anchor="center")
@@ -292,12 +331,12 @@ class App(tk.Tk):
 
         act = ttk.Frame(goods)
         act.pack(fill="x", pady=(8, 0))
-        self._node_button(act, "领用并开锁", self.do_borrow).pack(side="left")
+        self._node_button(act, "确认领用并开柜", self.do_borrow).pack(side="left")
 
     def _build_admin(self):
         f = self.tab_admin
 
-        issue = ttk.LabelFrame(f, text="发卡", padding=10)
+        issue = ttk.LabelFrame(f, text="发放领用卡", padding=10)
         issue.pack(fill="x")
         grid = ttk.Frame(issue)
         grid.pack(fill="x")
@@ -306,36 +345,36 @@ class App(tk.Tk):
         self.issue_name = ttk.Entry(grid, width=16)
         self.issue_name.grid(row=0, column=1, padx=(4, 16))
 
-        ttk.Label(grid, text="工号").grid(row=0, column=2, sticky="w")
+        ttk.Label(grid, text="学工号").grid(row=0, column=2, sticky="w")
         self.issue_staff = ttk.Entry(grid, width=16)
         self.issue_staff.grid(row=0, column=3, padx=(4, 16))
 
-        ttk.Label(grid, text="初始金额（元）").grid(row=0, column=4, sticky="w")
+        ttk.Label(grid, text="初始余额（元）").grid(row=0, column=4, sticky="w")
         self.issue_balance = ttk.Entry(grid, width=8)
         self.issue_balance.insert(0, "20")
         self.issue_balance.grid(row=0, column=5, padx=(4, 16))
 
-        self.issue_preview = ttk.Label(issue, text="未预读")
+        self.issue_preview = ttk.Label(issue, text="尚未读取待发放的卡")
         self.issue_preview.pack(anchor="w", pady=(6, 0))
         row = ttk.Frame(issue)
         row.pack(fill="x", pady=(6, 0))
-        self._node_button(row, "读卡预览", self.do_preview_issue).pack(side="left")
-        self._node_button(row, "读卡并写入", self.do_issue).pack(side="left", padx=6)
+        self._node_button(row, "读取待发放卡", self.do_preview_issue).pack(side="left")
+        self._node_button(row, "确认发卡", self.do_issue).pack(side="left", padx=6)
 
-        topup = ttk.LabelFrame(f, text="充值", padding=10)
+        topup = ttk.LabelFrame(f, text="领用卡充值", padding=10)
         topup.pack(fill="x", pady=10)
-        self.topup_card = ttk.Label(topup, text="未读卡")
+        self.topup_card = ttk.Label(topup, text="尚未读取待充值的领用卡")
         self.topup_card.pack(anchor="w")
         row = ttk.Frame(topup)
         row.pack(fill="x", pady=(6, 0))
-        self._node_button(row, "读卡", self.do_preview_topup).pack(side="left")
+        self._node_button(row, "读取领用卡", self.do_preview_topup).pack(side="left")
         ttk.Label(row, text="充值金额（元）").pack(side="left", padx=(12, 4))
         self.topup_amount = ttk.Entry(row, width=8)
         self.topup_amount.insert(0, "10")
         self.topup_amount.pack(side="left")
-        self._node_button(row, "充值", self.do_topup).pack(side="left", padx=6)
+        self._node_button(row, "确认充值", self.do_topup).pack(side="left", padx=6)
 
-        gate = ttk.LabelFrame(f, text="门禁", padding=10)
+        gate = ttk.LabelFrame(f, text="耗材柜门锁", padding=10)
         gate.pack(fill="x", pady=(0, 10))
         self.gate_info = ttk.Label(gate, text="")
         self.gate_info.pack(anchor="w")
@@ -345,21 +384,21 @@ class App(tk.Tk):
         self.hold_ms = ttk.Entry(row, width=8)
         self.hold_ms.insert(0, "2000")
         self.hold_ms.pack(side="left", padx=(4, 12))
-        self._node_button(row, "写入", self.do_set_hold).pack(side="left")
-        self._node_button(row, "读配置", self.refresh_gate).pack(side="left", padx=6)
-        self._node_button(row, "开锁计数清零", self.do_clear_count).pack(side="left", padx=6)
-        self._node_button(row, "手动开门", self.do_manual_open).pack(side="left", padx=6)
+        self._node_button(row, "保存开锁时长", self.do_set_hold).pack(side="left")
+        self._node_button(row, "刷新门锁状态", self.refresh_gate).pack(side="left", padx=6)
+        self._node_button(row, "开柜次数清零", self.do_clear_count).pack(side="left", padx=6)
+        self._node_button(row, "手动开柜", self.do_manual_open).pack(side="left", padx=6)
 
     def _build_cards(self):
         f = self.tab_cards
 
-        cards = ttk.LabelFrame(f, text="已登记卡片", padding=10)
+        cards = ttk.LabelFrame(f, text="已登记的领用卡", padding=10)
         cards.pack(fill="both", expand=True)
         self.card_tree = ttk.Treeview(cards, columns=("uid", "name", "staff", "perm", "enabled"),
                                       show="headings", height=8, selectmode="browse")
-        for key, label, width in [("uid", "卡号", 140), ("name", "姓名", 120),
-                                  ("staff", "工号", 120), ("perm", "权限", 70),
-                                  ("enabled", "启用", 70)]:
+        for key, label, width in [("uid", "卡号", 140), ("name", "持卡人", 120),
+                                  ("staff", "学工号", 120), ("perm", "卡片权限值", 90),
+                                  ("enabled", "使用状态", 80)]:
             self.card_tree.heading(key, text=label)
             self.card_tree.column(key, width=width, anchor="w")
         self.card_tree.pack(fill="both", expand=True)
@@ -379,8 +418,8 @@ class App(tk.Tk):
         flow = ttk.Frame(sub, padding=6)
         audit = ttk.Frame(sub, padding=6)
         pending = ttk.Frame(sub, padding=6)
-        sub.add(flow, text="业务流水")
-        sub.add(audit, text="管理审计")
+        sub.add(flow, text="业务记录")
+        sub.add(audit, text="管理员操作")
         sub.add(pending, text="待核对")
 
         bar = ttk.Frame(flow)
@@ -389,14 +428,14 @@ class App(tk.Tk):
         self.summary.pack(side="left")
         ttk.Button(bar, text="刷新", command=self.refresh_ledger).pack(side="right")
         ttk.Button(bar, text="导出 CSV", command=self.do_export).pack(side="right", padx=6)
-        ttk.Button(bar, text="删除选中流水", command=self.do_delete_ledger).pack(side="right")
+        ttk.Button(bar, text="删除选中记录", command=self.do_delete_ledger).pack(side="right")
 
         self.ledger_tree = ttk.Treeview(
             flow, columns=("ts", "uid", "kind", "amount", "balance", "result", "note"),
             show="headings", selectmode="browse")
         for key, label, width in [("ts", "时间", 150), ("uid", "卡号", 120),
-                                  ("kind", "类型", 80), ("amount", "金额", 90),
-                                  ("balance", "余额", 90), ("result", "结果码", 70),
+                                  ("kind", "操作", 105), ("amount", "金额", 90),
+                                  ("balance", "卡内余额", 90), ("result", "结果", 80),
                                   ("note", "备注", 260)]:
             self.ledger_tree.heading(key, text=label)
             self.ledger_tree.column(key, width=width, anchor="w")
@@ -411,7 +450,7 @@ class App(tk.Tk):
                             "status", "detail"),
             show="headings")
         for key, label, width in [("op", "操作编号", 230), ("started", "开始时间", 140),
-                                  ("actor", "管理员", 80), ("action", "动作", 90),
+                                  ("actor", "管理员", 80), ("action", "操作", 110),
                                   ("target", "目标", 100), ("amount", "金额/分", 80),
                                   ("status", "状态", 80), ("detail", "详情", 220)]:
             self.audit_tree.heading(key, text=label)
@@ -420,7 +459,7 @@ class App(tk.Tk):
 
         bar = ttk.Frame(pending)
         bar.pack(fill="x")
-        ttk.Label(bar, text="可能已执行但未确认的写入").pack(side="left")
+        ttk.Label(bar, text="执行结果待核对的操作").pack(side="left")
         ttk.Button(bar, text="刷新", command=self.refresh_pending).pack(side="right")
         ttk.Button(bar, text="核对选中", command=self.do_reconcile).pack(side="right", padx=6)
         self.pending_tree = ttk.Treeview(
@@ -428,7 +467,7 @@ class App(tk.Tk):
                               "amount", "before", "balance", "detail"),
             show="headings")
         for key, label, width in [("op", "操作编号", 230), ("started", "开始时间", 140),
-                                  ("actor", "管理员", 80), ("action", "动作", 90),
+                                  ("actor", "管理员", 80), ("action", "操作", 110),
                                   ("target", "目标", 100), ("amount", "金额/分", 80),
                                   ("before", "操作前余额", 90),
                                   ("balance", "预计余额", 90), ("detail", "详情", 220)]:
@@ -495,9 +534,9 @@ class App(tk.Tk):
     def _apply_session(self, admin):
         if admin:
             if not self.admin_tabs_visible:
-                self.nb.add(self.tab_admin, text="管理")
-                self.nb.add(self.tab_cards, text="卡台账")
-                self.nb.add(self.tab_ledger, text="流水")
+                self.nb.add(self.tab_admin, text="终端管理")
+                self.nb.add(self.tab_cards, text="领用卡管理")
+                self.nb.add(self.tab_ledger, text="操作记录")
                 self.admin_tabs_visible = True
             actor = self.auth.session.actor if self.auth.session is not None else ""
             self.auth_label.config(text="管理员：%s" % actor)
@@ -521,11 +560,11 @@ class App(tk.Tk):
     def _clear_admin_forms(self):
         self.issue_uid = None
         self.issue_preview_at = None
-        self.issue_preview.config(text="未预读")
+        self.issue_preview.config(text="尚未读取待发放的卡")
         self.topup_uid = None
         self.topup_balance = None
         self.topup_preview_at = None
-        self.topup_card.config(text="未读卡")
+        self.topup_card.config(text="尚未读取待充值的领用卡")
         if self.card_tree.selection():
             self.card_tree.selection_remove(*self.card_tree.selection())
 
@@ -558,7 +597,7 @@ class App(tk.Tk):
             self.log("管理员会话已失效，已切回普通模式")
 
     def _action_failed(self, prefix, exc):
-        self.log("%s：%s" % (prefix, exc))
+        self.log("%s：%s" % (prefix, _display_detail(exc)))
         if self.admin_tabs_visible and not self.auth.is_admin():
             self._session_lost()
 
@@ -605,7 +644,7 @@ class App(tk.Tk):
 
         self.connection_future = Future()
         self._set_connection_state(False, connecting=True)
-        self.log("连接中，正在检查高频节点和门禁节点…")
+        self.log("正在连接读卡器和耗材柜门锁…")
         Thread(
             target=_open_and_probe,
             args=(transport, self.slave, self.connection_future),
@@ -644,7 +683,7 @@ class App(tk.Tk):
             warning = f"连接配置保存失败：{exc}\n"
         hf_status = "在线" if card_present else "在线，未检测到卡片"
         prefix = self.startup_warning_text + "\n" if self.startup_warning_text else ""
-        self.log(prefix + warning + f"高频节点：{hf_status}\n门禁节点：在线")
+        self.log(prefix + warning + f"读卡器：{hf_status}\n柜门锁：在线")
         self._show_gate_config(gate)
 
     def disconnect(self):
@@ -660,7 +699,7 @@ class App(tk.Tk):
         except OSError as exc:
             message = f"关闭连接时出错：{exc}"
         self._set_connection_state(False)
-        self.card_uid.config(text="未读卡")
+        self.card_uid.config(text="请将领用卡放在读卡区")
         self.card_info.config(text="")
         self.card_balance.config(text="")
         self.refresh_gate()
@@ -708,26 +747,26 @@ class App(tk.Tk):
         try:
             rows = self.service.list_cards()
         except Exception as exc:
-            self.log("读取卡台账失败：%s" % exc)
+            self.log("读取领用卡登记失败：%s" % exc)
             return
         for c in rows:
             self.card_tree.insert("", "end", values=(
                 c["uid"], c["name"], c["staff"], c["permission"],
-                "是" if c["enabled"] else "否"))
+                "已启用" if c["enabled"] else "已停用"))
 
     def refresh_gate(self):
         if not self.connected:
-            self.gate_info.config(text="门禁未连接")
+            self.gate_info.config(text="柜门锁未连接")
             return
         try:
             cfg = self.service.lock_config(self.slave)
         except Exception as exc:
-            self.gate_info.config(text="门禁读取失败：%s" % exc)
+            self.gate_info.config(text="无法读取柜门锁状态：%s" % exc)
         else:
             self._show_gate_config(cfg)
 
     def _show_gate_config(self, cfg):
-        self.gate_info.config(text="开锁时长 %d ms，累计开锁 %d 次，配置版本 %04X"
+        self.gate_info.config(text="开锁时长 %d 毫秒，累计开柜 %d 次，配置版本 %04X"
                               % (cfg["hold_ms"], cfg["count"], cfg["version"]))
 
     def refresh_ledger(self):
@@ -739,16 +778,16 @@ class App(tk.Tk):
             rows = self.service.list_ledger()
             s = self.service.summary()
         except Exception as exc:
-            self.log("读取流水失败：%s" % exc)
+            self.log("读取业务记录失败：%s" % exc)
             return
         for r in rows:
             note = r["note"]
             if r["kind"] == "borrow" and r["result"] == 25 and note.startswith("余额不足，需 "):
                 note = f"余额不足，需 {money(r['amount'])}"
             self.ledger_tree.insert("", "end", iid=str(r["id"]), values=(
-                r["ts"], r["uid"], r["kind"], money(r["amount"]),
-                money(r["balance"]), r["result"], note))
-        self.summary.config(text="共 %d 条，成功 %d，失败 %d，累计消费 %s"
+                r["ts"], r["uid"], ACTION_LABELS.get(r["kind"], r["kind"]), money(r["amount"]),
+                money(r["balance"]), "成功" if r["result"] == 0 else "失败 (%d)" % r["result"], note))
+        self.summary.config(text="共 %d 条，成功 %d，失败 %d，领用扣费合计 %s"
                             % (s["total"], s["ok"], s["fail"], money(s["spent"])))
 
     def refresh_audit(self):
@@ -758,14 +797,14 @@ class App(tk.Tk):
         try:
             rows = self.service.list_audit()
         except Exception as exc:
-            self.log("读取审计失败：%s" % exc)
+            self.log("读取管理员操作记录失败：%s" % exc)
             return
         for r in rows:
             self.audit_tree.insert("", "end", values=(
-                r["operation_id"], r["started_at"], r["actor"], r["action"],
+                r["operation_id"], r["started_at"], r["actor"], ACTION_LABELS.get(r["action"], r["action"]),
                 r["target_uid"] or r["target_device"],
                 "" if r["amount_cents"] is None else r["amount_cents"],
-                r["status"], _audit_detail(r["detail"])))
+                AUDIT_STATUS_LABELS.get(r["status"], r["status"]), _audit_detail(r["detail"])))
 
     def refresh_pending(self):
         self.pending_tree.delete(*self.pending_tree.get_children())
@@ -779,7 +818,7 @@ class App(tk.Tk):
             return
         for r in rows:
             iid = self.pending_tree.insert("", "end", values=(
-                r["operation_id"], r["started_at"], r["actor"], r["action"],
+                r["operation_id"], r["started_at"], r["actor"], ACTION_LABELS.get(r["action"], r["action"]),
                 r["target_uid"] or r["target_device"],
                 "" if r["amount_cents"] is None else r["amount_cents"],
                 "" if r["balance_before"] is None else r["balance_before"],
@@ -795,48 +834,48 @@ class App(tk.Tk):
             self.card_uid.config(text="卡号 %s" % uid)
             card = self.ledger.get_card(uid)
             if card:
-                self.card_info.config(text="%s　工号 %s　权限 %d　%s"
-                                      % (card["name"], card["staff"], card["permission"],
+                self.card_info.config(text="持卡人 %s　学工号 %s　%s"
+                                      % (card["name"], card["staff"],
                                          "已启用" if card["enabled"] else "已停用"))
             else:
-                self.card_info.config(text="未登记，需在管理页发卡")
+                self.card_info.config(text="此卡尚未登记，请联系管理员")
             if info["balance"] is None:
-                self.card_balance.config(text="钱包未初始化")
+                self.card_balance.config(text=UNINITIALIZED_BALANCE)
             else:
-                self.card_balance.config(text="钱包余额 %s" % money(info["balance"]))
+                self.card_balance.config(text="卡内余额 %s" % money(info["balance"]))
             self.log("读卡成功 %s" % uid)
         except Exception as exc:
-            self.card_uid.config(text="未读卡")
+            self.card_uid.config(text="请将领用卡放在读卡区")
             self.card_info.config(text="")
             self.card_balance.config(text="")
-            self.log("读卡失败：%s" % exc)
+            self.log("读卡失败：%s" % _display_detail(exc))
 
     def do_refresh_balance(self):
         try:
             info = self.service.read_card(allow_uninitialized=True)
             if info["balance"] is None:
-                self.card_balance.config(text="钱包未初始化")
+                self.card_balance.config(text=UNINITIALIZED_BALANCE)
             else:
-                self.card_balance.config(text="钱包余额 %s" % money(info["balance"]))
+                self.card_balance.config(text="卡内余额 %s" % money(info["balance"]))
         except Exception as exc:
-            self.log("读余额失败：%s" % exc)
+            self.log("查询卡内余额失败：%s" % _display_detail(exc))
 
     @_guarded
     def do_borrow(self):
         sel = self.goods_tree.selection()
         if not sel:
-            messagebox.showinfo("提示", "先在列表里选一件耗材")
+            messagebox.showinfo("耗材领用", "请先在耗材清单中选择要领用的物品。")
             return
         goods_id = self.goods_index[sel[0]]
         try:
             r = self.service.borrow(goods_id, self.slave)
-            self.log("领用成功：%s，扣 %s，余额 %s，开锁 %d ms"
-                     % (r["goods"], money(r["paid"]), money(r["balance"]), r["hold_ms"]))
+            self.log("领用成功：%s。已扣费 %s，卡内余额 %s。请打开耗材柜取用。"
+                     % (r["goods"], money(r["paid"]), money(r["balance"])))
             self.refresh_ledger()
             self.refresh_gate()
             self.do_refresh_balance()
         except Exception as exc:
-            self.log("领用失败：%s" % exc)
+            self.log("领用失败：%s" % _display_detail(exc))
             self.refresh_ledger()
 
     # ------------------------------------------------------------ 管理业务
@@ -844,7 +883,7 @@ class App(tk.Tk):
         try:
             info = self.service.read_card(allow_uninitialized=True)
         except Exception as exc:
-            self._action_failed("发卡预读失败", exc)
+            self._action_failed("读取待发放卡失败", exc)
             return
         uid = info["uid"]
         self.issue_uid = uid
@@ -852,28 +891,28 @@ class App(tk.Tk):
         card = self.ledger.get_card(uid)
         state = "已登记" if card else "未登记"
         if info["balance"] is None:
-            balance_text = "钱包未初始化"
+            balance_text = UNINITIALIZED_BALANCE
         else:
-            balance_text = "当前余额 %s" % money(info["balance"])
+            balance_text = "卡内余额 %s" % money(info["balance"])
         self.issue_preview.config(text="卡号 %s，%s，%s" % (uid, state, balance_text))
-        self.log("发卡预读 %s" % uid)
+        self.log("已读取待发放卡 %s" % uid)
 
     @_guarded
     def do_issue(self):
         if self.issue_uid is None:
-            messagebox.showinfo("发卡", "请先点「读卡预览」确认目标卡")
+            messagebox.showinfo("发放领用卡", "请先点「读取待发放卡」确认卡号。")
             return
         if self.issue_preview_at is None or time.monotonic() - self.issue_preview_at > 30:
             self.issue_uid = None
             self.issue_preview_at = None
-            self.issue_preview.config(text="预读已过期，请重新读卡")
-            messagebox.showinfo("发卡", "预读已超过 30 秒，请重新读卡确认")
+            self.issue_preview.config(text="卡片信息已过期，请重新读取")
+            messagebox.showinfo("发放领用卡", "距上次读卡已超过 30 秒，请重新读取待发放的卡。")
             return
         uid = self.issue_uid
         name = self.issue_name.get().strip()
         staff = self.issue_staff.get().strip()
         if not name or not staff:
-            messagebox.showwarning("缺参数", "姓名与工号都要填")
+            messagebox.showwarning("持卡人信息不完整", "请填写姓名和学工号。")
             return
         try:
             cents = db.yuan_to_cents(self.issue_balance.get())
@@ -882,12 +921,12 @@ class App(tk.Tk):
             return
         if not messagebox.askyesno(
                 "确认发卡",
-                "卡号 %s\n姓名 %s\n工号 %s\n初始金额 %s"
+                "卡号 %s\n姓名 %s\n学工号 %s\n初始余额 %s"
                 % (uid, name, staff, money(cents))):
             return
         self.issue_uid = None
         self.issue_preview_at = None
-        self.issue_preview.config(text="未预读")
+        self.issue_preview.config(text="尚未读取待发放的卡")
         try:
             r = self.service.issue(name, staff, cents,
                                    expected_uid=uid, source="gui")
@@ -913,8 +952,8 @@ class App(tk.Tk):
             self.topup_uid = None
             self.topup_balance = None
             self.topup_preview_at = None
-            self.topup_card.config(text="卡号 %s　钱包未初始化，不能充值" % uid)
-            self.log("充值预读 %s：钱包未初始化" % uid)
+            self.topup_card.config(text="卡号 %s　%s，暂不能充值" % (uid, UNINITIALIZED_BALANCE))
+            self.log("领用卡 %s：%s" % (uid, UNINITIALIZED_BALANCE))
             return
         balance = info["balance"]
         card = self.ledger.get_card(uid)
@@ -922,25 +961,25 @@ class App(tk.Tk):
         self.topup_balance = balance
         self.topup_preview_at = time.monotonic()
         if card:
-            text = "卡号 %s　%s　工号 %s　%s　余额 %s" % (
+            text = "卡号 %s　%s　学工号 %s　%s　卡内余额 %s" % (
                 uid, card["name"], card["staff"],
                 "已启用" if card["enabled"] else "已停用", money(balance))
         else:
-            text = "卡号 %s　未登记　余额 %s" % (uid, money(balance))
+            text = "卡号 %s　未登记　卡内余额 %s" % (uid, money(balance))
         self.topup_card.config(text=text)
-        self.log("充值预读 %s，余额 %s" % (uid, money(balance)))
+        self.log("已读取领用卡 %s，卡内余额 %s" % (uid, money(balance)))
 
     @_guarded
     def do_topup(self):
         if self.topup_uid is None:
-            messagebox.showinfo("充值", "请先点「读卡」确认目标卡")
+            messagebox.showinfo("领用卡充值", "请先点「读取领用卡」确认卡号。")
             return
         if self.topup_preview_at is None or time.monotonic() - self.topup_preview_at > 30:
             self.topup_uid = None
             self.topup_balance = None
             self.topup_preview_at = None
-            self.topup_card.config(text="预读已过期，请重新读卡")
-            messagebox.showinfo("充值", "预读已超过 30 秒，请重新读卡确认")
+            self.topup_card.config(text="卡片信息已过期，请重新读取")
+            messagebox.showinfo("领用卡充值", "距上次读卡已超过 30 秒，请重新读取领用卡。")
             return
         uid = self.topup_uid
         balance = self.topup_balance
@@ -1007,7 +1046,7 @@ class App(tk.Tk):
         if not messagebox.askyesno(
                 "确认删除卡登记",
                 "删除卡 %s（%s）的本机登记？\n"
-                "卡内余额和历史流水会保留。这张卡将无法领用或充值，重新发卡会重设钱包余额。"
+                "卡内余额和历史记录会保留。这张卡将无法领用或充值，重新发卡会重设卡内余额。"
                 % (uid, name), default=messagebox.NO):
             return
         try:
@@ -1024,23 +1063,23 @@ class App(tk.Tk):
     def do_delete_ledger(self):
         selected = self.ledger_tree.selection()
         if not selected:
-            messagebox.showinfo("删除流水", "请先选中一条业务流水。")
+            messagebox.showinfo("删除业务记录", "请先选中一条业务记录。")
             return
         ledger_id = int(selected[0])
         ts, uid, kind, amount, *_ = self.ledger_tree.item(selected[0], "values")
         if not messagebox.askyesno(
-                "确认删除业务流水",
-                "删除流水 #%d？\n时间 %s，卡号 %s，类型 %s，金额 %s。\n"
-                "该流水将从列表、汇总和导出中移除，卡内余额不会变化。"
+                "确认删除业务记录",
+                "删除记录 #%d？\n时间 %s，卡号 %s，操作 %s，金额 %s。\n"
+                "该记录将从列表、汇总和导出中移除，卡内余额不会变化。"
                 % (ledger_id, ts, uid, kind, amount), default=messagebox.NO):
             return
         try:
             self.service.delete_ledger_entry(ledger_id, source="gui")
         except Exception as exc:
-            self._action_failed("删除流水失败", exc)
-            messagebox.showwarning("删除流水失败", str(exc))
+            self._action_failed("删除业务记录失败", exc)
+            messagebox.showwarning("删除业务记录失败", str(exc))
             return
-        self.log("已删除流水 #%d" % ledger_id)
+        self.log("已删除业务记录 #%d" % ledger_id)
         self.refresh_ledger()
         self.refresh_audit()
 
@@ -1056,7 +1095,7 @@ class App(tk.Tk):
             messagebox.showwarning("时长", "取值范围 100 至 60000 毫秒")
             return
         if not messagebox.askyesno(
-                "确认写入", "当前：%s\n目标开锁时长：%d ms" % (current, ms)):
+                "设置柜门开锁时长", "当前状态：%s\n新开锁时长：%d 毫秒" % (current, ms)):
             return
         try:
             r = self.service.lock_set_hold(self.slave, ms, source="gui")
@@ -1069,11 +1108,11 @@ class App(tk.Tk):
     @_guarded
     def do_clear_count(self):
         current = self.gate_info.cget("text")
-        if not messagebox.askyesno("确认清零", "当前：%s\n确认把开锁计数清零？" % current):
+        if not messagebox.askyesno("开柜次数清零", "当前状态：%s\n确认将累计开柜次数清零？" % current):
             return
         try:
             r = self.service.lock_reset_count(self.slave, source="gui")
-            self.log("开锁计数已清零（操作 %s）" % r["operation_id"][:8])
+            self.log("开柜次数已清零（操作 %s）" % r["operation_id"][:8])
             self.refresh_gate()
             self.refresh_audit()
         except Exception as exc:
@@ -1081,16 +1120,16 @@ class App(tk.Tk):
 
     @_guarded
     def do_manual_open(self):
-        if not messagebox.askyesno("手动开门", "确认对门禁节点 0x%02X 手动开门？" % self.slave):
+        if not messagebox.askyesno("手动开柜", "确认解锁耗材柜？"):
             return
         try:
             r = self.service.manual_open_gate(self.slave, source="gui")
-            self.log("手动开门成功，时长 %d ms（操作 %s）"
+            self.log("耗材柜已解锁，时长 %d 毫秒（操作 %s）"
                      % (r["hold_ms"], r["operation_id"][:8]))
             self.refresh_gate()
             self.refresh_audit()
         except Exception as exc:
-            self._action_failed("手动开门失败", exc)
+            self._action_failed("手动开柜失败", exc)
             self.refresh_pending()
             self.refresh_audit()
 
@@ -1098,7 +1137,7 @@ class App(tk.Tk):
     def do_export(self):
         path = filedialog.asksaveasfilename(
             defaultextension=".csv", filetypes=[("CSV", "*.csv")],
-            initialfile="流水.csv")
+            initialfile="耗材领用机业务记录.csv")
         if not path:
             return
         try:
@@ -1121,7 +1160,7 @@ class App(tk.Tk):
         executed = None
         if record["action"] == "manual_open":
             choice = messagebox.askyesnocancel(
-                "核对手动开门", "现场检查后，该次开门是否已经执行？\n是=已执行，否=未执行")
+                "核对手动开柜", "请现场确认耗材柜是否已解锁。\n是 = 已解锁，否 = 未解锁")
             if choice is None:
                 return
             executed = bool(choice)
@@ -1131,16 +1170,17 @@ class App(tk.Tk):
                                            source="gui")
             except svc.ProfileIncomplete as exc:
                 if not messagebox.askyesno(
-                        "补写附属块",
-                        "%s\n\n是否只补写块 5 后继续核对？" % exc):
-                    self.log("核对暂停：块 5 未补写")
+                        "补写领用卡资料",
+                        "%s\n\n是否补写领用卡资料后继续核对？卡内余额会保留。"
+                        % _display_detail(exc)):
+                    self.log("核对暂停：领用卡资料尚未补写")
                     self.refresh_pending()
                     return
                 r = self.service.reconcile(
                     record["operation_id"], executed=executed,
                     rewrite_profile=True, source="gui")
-            self.log("操作 %s 已核对：%s"
-                     % (r["operation_id"][:8], r["status"]))
+            self.log("操作 %s：%s"
+                     % (r["operation_id"][:8], AUDIT_STATUS_LABELS.get(r["status"], r["status"])))
             self.refresh_cards()
             self.refresh_ledger()
             self.refresh_audit()
@@ -1221,6 +1261,10 @@ def selftest():
                 check("启动为普通模式",
                       not app.admin_tabs_visible
                       and app.auth_button.cget("text") == "管理员登录")
+                app.do_read_card()
+                check("领用页显示领用卡和卡内余额",
+                      app.nb.tab(app.tab_borrow, "text") == "耗材领用"
+                      and app.card_balance.cget("text").startswith("卡内余额 "))
                 check("管理页初始隐藏",
                       app.nb.tab(app.tab_admin, "state") == "hidden")
                 check("卡台账初始隐藏",
@@ -1273,6 +1317,14 @@ def selftest():
                       app.admin_tabs_visible
                       and app.nb.tab(app.tab_admin, "state") == "normal"
                       and app.nb.tab(app.tab_cards, "state") == "normal")
+                check("操作记录显示中文操作和结果",
+                      app.nb.tab(app.tab_ledger, "text") == "操作记录"
+                      and any(app.ledger_tree.set(row, "kind") == "耗材领用"
+                              and app.ledger_tree.set(row, "result") == "成功"
+                              for row in app.ledger_tree.get_children())
+                      and any(app.audit_tree.set(row, "action") == "管理员登录"
+                              and app.audit_tree.set(row, "status") == "成功"
+                              for row in app.audit_tree.get_children()))
 
                 app.service.logout(source="gui")
                 app._apply_session(False)
@@ -1298,7 +1350,7 @@ def selftest():
                 app.do_preview_issue()
                 check("空白卡发卡预读不报错",
                       app.issue_uid == "A1B2C3D4"
-                      and "钱包未初始化" in app.issue_preview.cget("text"))
+                      and UNINITIALIZED_BALANCE in app.issue_preview.cget("text"))
                 app.issue_name.delete(0, "end")
                 app.issue_name.insert(0, "李四")
                 app.issue_staff.delete(0, "end")
