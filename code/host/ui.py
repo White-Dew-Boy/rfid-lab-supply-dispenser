@@ -36,6 +36,7 @@ DEFAULT_CFG = {
 
 DB_PATH = os.path.join(HERE, "data", "ledger.db")
 SLAVE = 0x0C
+HEALTH_INTERVAL_MS = 10000
 money = db.money
 
 FONT_UI = ("Microsoft YaHei UI", 10)
@@ -184,6 +185,8 @@ class App(tk.Tk):
         self.topup_balance = None
         self.topup_preview_at = None
         self._action_running = False
+        self._last_health_state = None
+        self._health_failures = 0
         self.startup_warning_text = ""
         try:
             pending_count = len(self.ledger.pending_audits())
@@ -209,6 +212,7 @@ class App(tk.Tk):
         else:
             self.log("请填写节点地址或串口号，再点击「连接」。")
         self.after(1000, self._session_tick)
+        self.after(HEALTH_INTERVAL_MS, self._health_tick)
 
     def _build_top(self):
         bar = ttk.Frame(self, padding=(10, 8))
@@ -237,6 +241,8 @@ class App(tk.Tk):
         authbar.pack(fill="x")
         self.auth_label = ttk.Label(authbar, text="普通模式")
         self.auth_label.pack(side="left")
+        self.link_status = ttk.Label(authbar, text="未连接")
+        self.link_status.pack(side="left", padx=(18, 0))
         self.auth_button = ttk.Button(authbar, text="管理员登录", command=self.toggle_login)
         self.auth_button.pack(side="right")
 
@@ -596,6 +602,57 @@ class App(tk.Tk):
             self._apply_session(False)
             self.log("管理员会话已失效，已切回普通模式")
 
+    def _set_link_status(self, text, level="idle"):
+        colors = {"ok": "#1a7f37", "warn": "#9a6700",
+                  "error": "#c62828", "idle": "#555555"}
+        self.link_status.config(text=text, foreground=colors.get(level, "#555555"))
+
+    def _health_tick(self):
+        """定时轻量探测两个节点，只更新提示，不延长管理员会话。"""
+        if self.connected and self.connection_future is None and not self._action_running:
+            try:
+                result = self.service.health_check(self.slave)
+            except Exception as exc:
+                self._register_health_failure("连接检查失败", str(exc))
+            else:
+                if result["busy"]:
+                    self._health_failures = 0
+                    self._set_link_status("节点被占用，未探测", "warn")
+                elif result["hf"] and result["lock"]:
+                    self._health_failures = 0
+                    self._set_link_status("连接正常", "ok")
+                    if self._last_health_state is False:
+                        self.log("连接检查恢复正常")
+                    self._last_health_state = True
+                else:
+                    parts = []
+                    detail = []
+                    if not result["hf"]:
+                        parts.append("高频节点无响应")
+                        if result["hf_detail"]:
+                            detail.append("高频：%s" % result["hf_detail"])
+                    if not result["lock"]:
+                        parts.append("门禁节点无响应")
+                        if result["lock_detail"]:
+                            detail.append("门禁：%s" % result["lock_detail"])
+                    self._register_health_failure(
+                        "连接异常：%s" % "、".join(parts), "；".join(detail))
+        self.after(HEALTH_INTERVAL_MS, self._health_tick)
+
+    def _register_health_failure(self, text, detail=""):
+        self._health_failures += 1
+        if self._health_failures >= 3:
+            self.disconnect("连续 3 次连接检查失败，已自动断开并退出管理员会话。")
+            self._set_link_status("连接异常，已自动断开", "error")
+            self._health_failures = 0
+            self._last_health_state = None
+            return
+        self._set_link_status("%s（%d/3）" % (text, self._health_failures), "error")
+        if self._last_health_state is not False:
+            suffix = "（%s）" % detail if detail else ""
+            self.log(text + suffix)
+        self._last_health_state = False
+
     def _action_failed(self, prefix, exc):
         self.log("%s：%s" % (prefix, _display_detail(exc)))
         if self.admin_tabs_visible and not self.auth.is_admin():
@@ -618,6 +675,12 @@ class App(tk.Tk):
     def _set_connection_state(self, connected, connecting=False):
         label = "连接中…" if connecting else "断开" if connected else "连接"
         self.connection_button.config(text=label, state="disabled" if connecting else "normal")
+        if connecting:
+            self._set_link_status("连接中…", "warn")
+        elif connected:
+            self._set_link_status("连接正常", "ok")
+        else:
+            self._set_link_status("未连接", "idle")
         locked = connected or connecting
         self.conn_mode.config(state="disabled" if locked else "readonly")
         state = "disabled" if locked else "normal"
@@ -643,6 +706,8 @@ class App(tk.Tk):
             return
 
         self.connection_future = Future()
+        self._last_health_state = None
+        self._health_failures = 0
         self._set_connection_state(False, connecting=True)
         self.log("正在连接读卡器和耗材柜门锁…")
         Thread(
@@ -663,6 +728,7 @@ class App(tk.Tk):
             transport, card_present, gate = future.result()
         except svc.ServiceError as exc:
             self._set_connection_state(False)
+            self._set_link_status("连接失败", "error")
             self.log(f"连接失败：{exc}")
             return
 
@@ -675,6 +741,7 @@ class App(tk.Tk):
             self.cfg.update(mode=mode, port_hf=transport.port_hf, port_lock=transport.port_lock)
         self._sync_conn_fields()
         self._set_connection_state(True)
+        self._last_health_state = True
 
         warning = ""
         try:
@@ -686,8 +753,9 @@ class App(tk.Tk):
         self.log(prefix + warning + f"读卡器：{hf_status}\n柜门锁：在线")
         self._show_gate_config(gate)
 
-    def disconnect(self):
-        message = "已断开连接"
+    def disconnect(self, message="已断开连接"):
+        self._last_health_state = None
+        self._health_failures = 0
         if self.admin_tabs_visible:
             try:
                 self.service.logout(source="gui", detail="设备断开")
@@ -1258,6 +1326,35 @@ def selftest():
             settle()
             check("节点连接", app.connected)
             if app.connected:
+                check("连接状态提示正常",
+                      app.link_status.cget("text") == "连接正常")
+                app._health_tick()
+                settle()
+                check("定时探测保持正常",
+                      app.link_status.cget("text") == "连接正常")
+                actual_health = app.service.health_check
+                app.service.health_check = lambda slave=SLAVE: {
+                    "hf": False, "lock": True, "busy": False,
+                    "hf_detail": "模拟超时", "lock_detail": ""}
+                app._health_tick()
+                settle()
+                check("定时探测提示高频异常",
+                      "高频节点无响应" in app.link_status.cget("text"))
+                app.service.health_check = lambda slave=SLAVE: {
+                    "hf": True, "lock": True, "busy": False,
+                    "hf_detail": "成功", "lock_detail": "2000 ms"}
+                app._health_tick()
+                settle()
+                check("定时探测恢复正常提示",
+                      app.link_status.cget("text") == "连接正常")
+                app.service.health_check = lambda slave=SLAVE: {
+                    "hf": False, "lock": False, "busy": True,
+                    "hf_detail": "", "lock_detail": ""}
+                app._health_tick()
+                settle()
+                check("定时探测提示节点占用",
+                      "占用" in app.link_status.cget("text"))
+                app.service.health_check = actual_health
                 check("启动为普通模式",
                       not app.admin_tabs_visible
                       and app.auth_button.cget("text") == "管理员登录")
@@ -1486,6 +1583,34 @@ def selftest():
                 except svc.ServiceError:
                     check("普通模式删除流水被拒",
                           any(row["id"] == existing_entry for row in app.ledger.list_ledger()))
+
+                auth_mod.IDLE_TIMEOUT = original["timeout"]
+                app.service.login("admin", "test-password")
+                app._apply_session(True)
+                settle()
+                check("自动断开前管理员已登录", app.admin_tabs_visible)
+                actual_health = app.service.health_check
+                app.service.health_check = lambda slave=SLAVE: {
+                    "hf": False, "lock": False, "busy": False,
+                    "hf_detail": "模拟超时", "lock_detail": "模拟超时"}
+                app._health_tick()
+                settle()
+                check("第 1 次失败保持连接",
+                      app.connected and "1/3" in app.link_status.cget("text"))
+                app._health_tick()
+                settle()
+                check("第 2 次失败保持连接",
+                      app.connected and "2/3" in app.link_status.cget("text"))
+                app._health_tick()
+                settle()
+                check("连续 3 次失败自动断开",
+                      not app.connected
+                      and app.connection_button.cget("text") == "连接")
+                check("自动断开退出管理员会话",
+                      not app.admin_tabs_visible and not app.auth.is_admin())
+                check("自动断开状态提示",
+                      "已自动断开" in app.link_status.cget("text"))
+                app.service.health_check = actual_health
     except Exception as exc:
         check("执行过程未抛异常", False, "%s: %s" % (type(exc).__name__, exc))
     finally:

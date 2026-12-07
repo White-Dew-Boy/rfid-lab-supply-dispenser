@@ -265,6 +265,14 @@ def selftest():
 
                     check("普通模式不持有会话", not service.auth.is_admin())
 
+                    health = service.health_check()
+                    check("健康探测高频在线", health["hf"])
+                    check("健康探测门禁在线", health["lock"])
+                    hf.remove()
+                    health = service.health_check()
+                    check("无卡时链路仍在线", health["hf"] and health["lock"])
+                    hf.place(uid_registered)
+
                     # A05 凭据缺失或损坏时不建立会话
                     missing = os.path.join(folder, "missing_auth.json")
                     missing_service = svc.Service(

@@ -163,7 +163,7 @@ class Service:
             pass
 
     @contextmanager
-    def _device_session(self, require_transport=True):
+    def _device_session(self, require_transport=True, wait=1.0):
         """同一进程和同一部署内只允许一个业务流程占用节点。"""
         with self._device_lock:
             if require_transport:
@@ -177,7 +177,7 @@ class Service:
                 except OSError as exc:
                     raise ServiceError("无法创建节点占用锁：%s" % exc) from None
                 try:
-                    self._lock_file(handle)
+                    self._lock_file(handle, wait)
                 except OSError:
                     handle.close()
                     raise ServiceError("节点正被另一个上位机进程占用，请稍后再试") from None
@@ -192,12 +192,12 @@ class Service:
                     handle.close()
 
     @staticmethod
-    def _lock_file(handle):
+    def _lock_file(handle, wait=1.0):
         handle.seek(0, os.SEEK_END)
         if handle.tell() == 0:
             handle.write(b"0")
             handle.flush()
-        deadline = time.time() + 1.0
+        deadline = time.time() + max(0.0, wait)
         while True:
             handle.seek(0)
             try:
@@ -324,6 +324,36 @@ class Service:
                     return {"uid": uid, "balance": None, "block": None}
                 raise
             return {"uid": uid, "balance": balance, "block": block_bytes}
+
+    def health_check(self, slave=0x0C):
+        """
+        只读探测两个节点是否仍然可通信。
+
+        只发寻卡帧和读门禁配置，不做防冲突与选卡，不改变当前卡片状态。
+        与业务写操作共用设备锁；节点被其他进程占用时返回 busy。
+        """
+        result = {"hf": False, "lock": False, "busy": False,
+                  "hf_detail": "", "lock_detail": ""}
+        try:
+            with self._device_session(wait=0.2):
+                try:
+                    status = self._request_card()
+                    result["hf"] = True
+                    result["hf_detail"] = rp.fault_text(status)
+                except Exception as exc:
+                    result["hf_detail"] = str(exc)
+                try:
+                    cfg = self.lock_config(slave, tries=1)
+                    result["lock"] = True
+                    result["lock_detail"] = "%d ms" % cfg["hold_ms"]
+                except Exception as exc:
+                    result["lock_detail"] = str(exc)
+        except ServiceError as exc:
+            if "占用" in str(exc):
+                result["busy"] = True
+            else:
+                raise
+        return result
 
     def _read_block(self, block):
         r = self.t.xfer_hf(rp.build(rp.CMD_READ_BLOCK, bytes([block])))
