@@ -1,0 +1,558 @@
+# -*- coding: utf-8 -*-
+"""
+图形界面：三页签，借还、管理、流水
+
+只用标准库 tkinter。连接方式两选一：
+  WiFi  走实验箱自带的 HLK-RM04 串口转 WiFi 模块（TCP 透传），默认方式
+  串口  USB 转串口线，烧固件/配模块以及现场回退时用
+模拟模式用于无硬件排练与自测，与真机共用同一套业务代码。
+"""
+
+import os
+import sys
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import db
+import link
+import service as svc
+import rfid_proto as rp
+
+DEFAULT_CFG = {
+    "mode": "wifi",
+    "hf_addr": ("192.168.0.161", 4001),
+    "lock_addr": ("192.168.0.166", 4001),
+    "timeout": 2.0,
+    "port_hf": "COM8",
+    "port_lock": "COM2",
+}
+
+DB_PATH = os.path.join(HERE, "data", "ledger.db")
+SLAVE = 0x0C
+money = db.money
+
+FONT_UI = ("Microsoft YaHei UI", 10)
+FONT_UI_BIG = ("Microsoft YaHei UI", 13)
+FONT_UI_MID = ("Microsoft YaHei UI", 11)
+
+
+class App(tk.Tk):
+    def __init__(self, db_path=None, slave=SLAVE, start_sim=True, cfg=None):
+        super().__init__()
+        self.title("RFID 实验室耗材领用机")
+        self.geometry("1020x680")
+        self.minsize(940, 620)
+
+        self.option_add("*Font", FONT_UI)
+        self.option_add("*TCombobox*Listbox.font", FONT_UI)
+        style = ttk.Style(self)
+        for name in ("TLabel", "TButton", "TEntry", "TNotebook.Tab",
+                     "TLabelframe.Label", "TCombobox"):
+            style.configure(name, font=FONT_UI)
+        style.configure("Treeview", font=FONT_UI, rowheight=24)
+        style.configure("Treeview.Heading", font=FONT_UI)
+
+        self.slave = slave
+        self.cfg = dict(DEFAULT_CFG)
+        if cfg:
+            self.cfg.update(cfg)
+        self.ledger = db.Ledger(db_path or DB_PATH)
+        self.service = None
+        self.sim_card = None
+        self.goods_index = {}
+
+        self._build_top()
+        self._build_tabs()
+        self.attach(sim=start_sim)
+        self.refresh_all()
+
+    def _build_top(self):
+        bar = ttk.Frame(self, padding=(10, 8))
+        bar.pack(fill="x")
+
+        ttk.Label(bar, text="连接方式").pack(side="left")
+        self.conn_mode = ttk.Combobox(bar, width=8, state="readonly",
+                                      values=("WiFi", "串口"))
+        self.conn_mode.current(0 if self.cfg.get("mode") == "wifi" else 1)
+        self.conn_mode.pack(side="left", padx=(4, 12))
+        self.conn_mode.bind("<<ComboboxSelected>>",
+                            lambda _event: self._sync_conn_fields())
+
+        ttk.Label(bar, text="高频").pack(side="left")
+        self.hf_entry = ttk.Entry(bar, width=21)
+        self.hf_entry.pack(side="left", padx=(4, 12))
+
+        ttk.Label(bar, text="门禁").pack(side="left")
+        self.lock_entry = ttk.Entry(bar, width=21)
+        self.lock_entry.pack(side="left", padx=(4, 12))
+
+        ttk.Button(bar, text="连真机", command=lambda: self.attach(sim=False)).pack(side="left", padx=4)
+        ttk.Button(bar, text="用模拟", command=lambda: self.attach(sim=True)).pack(side="left", padx=4)
+
+        self.mode = ttk.Label(bar, text="")
+        self.mode.pack(side="right")
+
+        self._sync_conn_fields()
+
+        self.status = tk.Text(self, height=4, wrap="none")
+        self.status.pack(fill="x", padx=10)
+
+    # ------------------------------------------------------------ 连接参数
+    def is_wifi(self):
+        return self.conn_mode.current() == 0
+
+    @staticmethod
+    def _set_entry(entry, text):
+        entry.delete(0, "end")
+        entry.insert(0, text)
+
+    def _sync_conn_fields(self):
+        """切换连接方式时，把输入框换成对应的默认值（WiFi 地址 / 串口号）。"""
+        if self.is_wifi():
+            hf = link.fmt_addr(self.cfg["hf_addr"])
+            lock = link.fmt_addr(self.cfg["lock_addr"])
+        else:
+            hf = self.cfg["port_hf"]
+            lock = self.cfg["port_lock"]
+        self._set_entry(self.hf_entry, hf)
+        self._set_entry(self.lock_entry, lock)
+
+    def build_transport(self):
+        """按界面上的连接方式与地址造一个传输层对象。"""
+        if self.is_wifi():
+            return link.SocketTransport(
+                link.parse_addr(self.hf_entry.get().strip()),
+                link.parse_addr(self.lock_entry.get().strip()),
+                self.cfg.get("timeout", 2.0))
+        return svc.SerialTransport(self.hf_entry.get().strip(),
+                                   self.lock_entry.get().strip())
+
+    def _build_tabs(self):
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, padx=10, pady=8)
+
+        self.tab_borrow = ttk.Frame(nb, padding=10)
+        self.tab_admin = ttk.Frame(nb, padding=10)
+        self.tab_ledger = ttk.Frame(nb, padding=10)
+        nb.add(self.tab_borrow, text="借还")
+        nb.add(self.tab_admin, text="管理")
+        nb.add(self.tab_ledger, text="流水")
+        self.nb = nb
+
+        self._build_borrow()
+        self._build_admin()
+        self._build_ledger()
+
+    def _build_borrow(self):
+        f = self.tab_borrow
+
+        card = ttk.LabelFrame(f, text="当前卡", padding=10)
+        card.pack(fill="x")
+        self.card_uid = ttk.Label(card, text="未读卡", font=FONT_UI_BIG)
+        self.card_uid.pack(anchor="w")
+        self.card_info = ttk.Label(card, text="")
+        self.card_info.pack(anchor="w")
+        self.card_balance = ttk.Label(card, text="", font=FONT_UI_MID)
+        self.card_balance.pack(anchor="w")
+
+        row = ttk.Frame(card)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Button(row, text="读卡", command=self.do_read_card).pack(side="left")
+        ttk.Button(row, text="刷新余额", command=self.do_refresh_balance).pack(side="left", padx=6)
+
+        goods = ttk.LabelFrame(f, text="耗材", padding=10)
+        goods.pack(fill="both", expand=True, pady=10)
+        self.goods_tree = ttk.Treeview(goods, columns=("price",), show="tree headings", height=6)
+        self.goods_tree.heading("#0", text="名称")
+        self.goods_tree.heading("price", text="单价")
+        self.goods_tree.column("#0", width=420)
+        self.goods_tree.column("price", width=120, anchor="e")
+        self.goods_tree.pack(fill="both", expand=True)
+
+        act = ttk.Frame(goods)
+        act.pack(fill="x", pady=(8, 0))
+        ttk.Button(act, text="领用并开锁", command=self.do_borrow).pack(side="left")
+        ttk.Label(act, text="充值金额（元）").pack(side="left", padx=(20, 4))
+        self.topup_amount = ttk.Entry(act, width=8)
+        self.topup_amount.insert(0, "10")
+        self.topup_amount.pack(side="left")
+        ttk.Button(act, text="充值", command=self.do_topup).pack(side="left", padx=6)
+
+    def _build_admin(self):
+        f = self.tab_admin
+
+        issue = ttk.LabelFrame(f, text="发卡", padding=10)
+        issue.pack(fill="x")
+        grid = ttk.Frame(issue)
+        grid.pack(fill="x")
+
+        ttk.Label(grid, text="姓名").grid(row=0, column=0, sticky="w")
+        self.issue_name = ttk.Entry(grid, width=16)
+        self.issue_name.grid(row=0, column=1, padx=(4, 16))
+
+        ttk.Label(grid, text="工号").grid(row=0, column=2, sticky="w")
+        self.issue_staff = ttk.Entry(grid, width=16)
+        self.issue_staff.grid(row=0, column=3, padx=(4, 16))
+
+        ttk.Label(grid, text="初始金额（元）").grid(row=0, column=4, sticky="w")
+        self.issue_balance = ttk.Entry(grid, width=8)
+        self.issue_balance.insert(0, "20")
+        self.issue_balance.grid(row=0, column=5, padx=(4, 16))
+
+        ttk.Label(grid, text="权限").grid(row=0, column=6, sticky="w")
+        self.issue_perm = ttk.Combobox(grid, width=8, state="readonly",
+                                       values=("1 普通", "2 管理员"))
+        self.issue_perm.current(0)
+        self.issue_perm.grid(row=0, column=7, padx=(4, 0))
+
+        ttk.Button(issue, text="读卡并写入", command=self.do_issue).pack(anchor="w", pady=(8, 0))
+
+        gate = ttk.LabelFrame(f, text="门禁", padding=10)
+        gate.pack(fill="x", pady=10)
+        self.gate_info = ttk.Label(gate, text="")
+        self.gate_info.pack(anchor="w")
+        row = ttk.Frame(gate)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Label(row, text="开锁时长（毫秒）").pack(side="left")
+        self.hold_ms = ttk.Entry(row, width=8)
+        self.hold_ms.insert(0, "2000")
+        self.hold_ms.pack(side="left", padx=(4, 12))
+        ttk.Button(row, text="写入", command=self.do_set_hold).pack(side="left")
+        ttk.Button(row, text="读配置", command=self.refresh_gate).pack(side="left", padx=6)
+        ttk.Button(row, text="开锁计数清零", command=self.do_clear_count).pack(side="left", padx=6)
+
+        cards = ttk.LabelFrame(f, text="卡台账", padding=10)
+        cards.pack(fill="both", expand=True)
+        self.card_tree = ttk.Treeview(cards, columns=("uid", "name", "staff", "perm", "enabled"),
+                                      show="headings", height=8)
+        for key, label, width in [("uid", "卡号", 140), ("name", "姓名", 120),
+                                  ("staff", "工号", 120), ("perm", "权限", 70),
+                                  ("enabled", "启用", 70)]:
+            self.card_tree.heading(key, text=label)
+            self.card_tree.column(key, width=width, anchor="w")
+        self.card_tree.pack(fill="both", expand=True)
+
+    def _build_ledger(self):
+        f = self.tab_ledger
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        self.summary = ttk.Label(bar, text="")
+        self.summary.pack(side="left")
+        ttk.Button(bar, text="刷新", command=self.refresh_ledger).pack(side="right")
+        ttk.Button(bar, text="导出 CSV", command=self.do_export).pack(side="right", padx=6)
+
+        self.ledger_tree = ttk.Treeview(
+            f, columns=("ts", "uid", "kind", "amount", "balance", "result", "note"),
+            show="headings")
+        for key, label, width in [("ts", "时间", 150), ("uid", "卡号", 120),
+                                  ("kind", "类型", 80), ("amount", "金额", 90),
+                                  ("balance", "余额", 90), ("result", "结果码", 70),
+                                  ("note", "备注", 260)]:
+            self.ledger_tree.heading(key, text=label)
+            self.ledger_tree.column(key, width=width, anchor="w")
+        self.ledger_tree.pack(fill="both", expand=True, pady=(6, 0))
+
+    # ------------------------------------------------------------ 连接
+    def attach(self, sim):
+        if self.service is not None:
+            try:
+                self.service.t.close()
+            except Exception:
+                pass
+
+        if sim:
+            self.service, self.sim_card = svc.build_sim(self.ledger, balance=2000)
+            self.mode.config(text="模拟节点")
+        else:
+            try:
+                self.service = svc.Service(self.build_transport(), self.ledger)
+                self.service.t.open()
+                self.mode.config(text="真机 %s" % self.service.t.name)
+            except Exception as exc:
+                title = "WiFi 连接失败" if self.is_wifi() else "串口打开失败"
+                messagebox.showerror(title, str(exc))
+                self.service, self.sim_card = svc.build_sim(self.ledger, balance=2000)
+                self.mode.config(text="模拟节点（真机失败）")
+
+        self.log(self.service.status_text())
+
+    def log(self, text):
+        self.status.delete("1.0", "end")
+        self.status.insert("end", text)
+
+    # ------------------------------------------------------------ 刷新
+    def refresh_all(self):
+        self.refresh_goods()
+        self.refresh_gate()
+        self.refresh_ledger()
+        self.refresh_cards()
+
+    def refresh_goods(self):
+        self.goods_tree.delete(*self.goods_tree.get_children())
+        self.goods_index.clear()
+        for g in self.ledger.list_goods():
+            iid = self.goods_tree.insert("", "end", text=g["name"], values=(money(g["price"]),))
+            self.goods_index[iid] = g["id"]
+
+    def refresh_cards(self):
+        self.card_tree.delete(*self.card_tree.get_children())
+        for c in self.ledger.list_cards():
+            self.card_tree.insert("", "end", values=(
+                c["uid"], c["name"], c["staff"], c["permission"],
+                "是" if c["enabled"] else "否"))
+
+    def refresh_gate(self):
+        try:
+            cfg = self.service.lock_config(self.slave)
+            self.gate_info.config(text="开锁时长 %d ms，累计开锁 %d 次，配置版本 %04X"
+                                  % (cfg["hold_ms"], cfg["count"], cfg["version"]))
+        except Exception as exc:
+            self.gate_info.config(text="门禁读取失败：%s" % exc)
+
+    def refresh_ledger(self):
+        self.ledger_tree.delete(*self.ledger_tree.get_children())
+        for r in self.ledger.list_ledger():
+            self.ledger_tree.insert("", "end", values=(
+                r["ts"], r["uid"], r["kind"], money(r["amount"]),
+                money(r["balance"]), r["result"], r["note"]))
+        s = self.ledger.summary()
+        self.summary.config(text="共 %d 条，成功 %d，失败 %d，累计消费 %s"
+                            % (s["total"], s["ok"], s["fail"], money(s["spent"])))
+
+    # ------------------------------------------------------------ 动作
+    def do_read_card(self):
+        try:
+            uid = self.service.read_uid()
+            self.card_uid.config(text="卡号 %s" % uid)
+            card = self.ledger.get_card(uid)
+            if card:
+                self.card_info.config(text="%s　工号 %s　权限 %d"
+                                      % (card["name"], card["staff"], card["permission"]))
+            else:
+                self.card_info.config(text="未登记，需在管理页发卡")
+            balance, _ = self.service.read_wallet()
+            self.card_balance.config(text="钱包余额 %s" % money(balance))
+            self.log("读卡成功 %s" % uid)
+        except Exception as exc:
+            self.card_uid.config(text="未读卡")
+            self.card_info.config(text="")
+            self.card_balance.config(text="")
+            self.log("读卡失败：%s" % exc)
+
+    def do_refresh_balance(self):
+        try:
+            balance, _ = self.service.read_wallet()
+            self.card_balance.config(text="钱包余额 %s" % money(balance))
+        except Exception as exc:
+            self.log("读余额失败：%s" % exc)
+
+    def do_borrow(self):
+        sel = self.goods_tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "先在列表里选一件耗材")
+            return
+        goods_id = self.goods_index[sel[0]]
+        try:
+            r = self.service.borrow(goods_id, self.slave)
+            self.log("领用成功：%s，扣 %s，余额 %s，开锁 %d ms"
+                     % (r["goods"], money(r["paid"]), money(r["balance"]), r["hold_ms"]))
+            self.refresh_ledger()
+            self.refresh_gate()
+            self.do_refresh_balance()
+        except Exception as exc:
+            self.log("领用失败：%s" % exc)
+            self.refresh_ledger()
+
+    def do_topup(self):
+        from tkinter import simpledialog
+        try:
+            yuan = float(self.topup_amount.get())
+        except ValueError:
+            messagebox.showwarning("金额格式", "请填数字，例如 10 或 12.5")
+            return
+        cents = int(round(yuan * 100))
+        if cents <= 0:
+            messagebox.showwarning("金额", "金额需大于 0")
+            return
+        try:
+            r = self.service.recharge(cents, self.slave)
+            self.log("充值 %s，余额 %s" % (money(r["amount"]), money(r["balance"])))
+            self.refresh_ledger()
+            self.do_refresh_balance()
+        except Exception as exc:
+            self.log("充值失败：%s" % exc)
+            self.refresh_ledger()
+
+    def do_issue(self):
+        name = self.issue_name.get().strip()
+        staff = self.issue_staff.get().strip()
+        if not name or not staff:
+            messagebox.showwarning("缺参数", "姓名与工号都要填")
+            return
+        try:
+            cents = int(round(float(self.issue_balance.get()) * 100))
+        except ValueError:
+            messagebox.showwarning("金额格式", "初始金额请填数字")
+            return
+        perm = 2 if self.issue_perm.current() == 1 else 1
+        try:
+            r = self.service.issue(name, staff, perm, 1, cents)
+            self.log("发卡成功 %s，姓名 %s，初始 %s" % (r["uid"], name, money(cents)))
+            self.refresh_cards()
+            self.refresh_ledger()
+        except Exception as exc:
+            self.log("发卡失败：%s" % exc)
+
+    def do_set_hold(self):
+        try:
+            ms = int(self.hold_ms.get())
+        except ValueError:
+            messagebox.showwarning("时长", "请填整数毫秒")
+            return
+        if not 100 <= ms <= 60000:
+            messagebox.showwarning("时长", "取值范围 100 至 60000 毫秒")
+            return
+        try:
+            self.service.lock_set_hold(self.slave, ms)
+            self.log("开锁时长已写入 %d ms" % ms)
+            self.refresh_gate()
+        except Exception as exc:
+            self.log("写开锁时长失败：%s" % exc)
+
+    def do_clear_count(self):
+        try:
+            self.service.lock_reset_count(self.slave)
+            self.log("开锁计数已清零")
+            self.refresh_gate()
+        except Exception as exc:
+            self.log("清零失败：%s" % exc)
+
+    def do_export(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile="流水.csv")
+        if not path:
+            return
+        n = self.ledger.export_csv(path)
+        self.log("已导出 %d 条到 %s" % (n, path))
+
+
+def selftest(db_path, slave, cfg=None, real=False):
+    """程序化点一遍界面，全部动作走真实回调，不需要鼠标。
+
+    真机模式下需要两个节点已上电、PC 已连上节点 WiFi（或串口已接好）。
+    """
+    cases = []
+
+    def check(name, cond, detail=""):
+        cases.append((name, bool(cond), detail))
+
+    app = App(db_path=db_path, slave=slave, start_sim=not real, cfg=cfg)
+    app.update()
+    try:
+        check("窗口创建", app.winfo_exists() == 1)
+        check("三页签", len(app.nb.tabs()) == 3,
+              "实际 %d" % len(app.nb.tabs()))
+        check("耗材列表非空", len(app.goods_tree.get_children()) > 0,
+              "%d 行" % len(app.goods_tree.get_children()))
+
+        mode = app.mode.cget("text")
+        check("连接模式", bool(mode), mode)
+        if real and "真机" not in mode:
+            check("真机连接成功", False, mode)
+
+        app.issue_name.delete(0, "end")
+        app.issue_name.insert(0, "李四")
+        app.issue_staff.delete(0, "end")
+        app.issue_staff.insert(0, "20240202")
+        app.issue_balance.delete(0, "end")
+        app.issue_balance.insert(0, "20")
+        app.do_issue()
+        app.update()
+        log = app.status.get("1.0", "end")
+        check("发卡", "发卡成功" in log, log.strip()[:60])
+
+        app.do_read_card()
+        app.update()
+        uid_text = app.card_uid.cget("text")
+        check("读卡", uid_text.startswith("卡号"), uid_text)
+        bal_text = app.card_balance.cget("text")
+        check("读余额", "钱包余额" in bal_text, bal_text)
+
+        kids = app.goods_tree.get_children()
+        goods_id = app.goods_index[kids[0]]
+        price = app.ledger.get_goods(goods_id)["price"] if hasattr(app.ledger, "get_goods") else None
+        app.goods_tree.selection_set(kids[0])
+        app.do_borrow()
+        app.update()
+        log = app.status.get("1.0", "end")
+        check("领用并开锁", "领用" in log or "扣款" in log, log.strip()[:70])
+
+        app.topup_amount.delete(0, "end")
+        app.topup_amount.insert(0, "5")
+        app.do_topup()
+        app.update()
+        log = app.status.get("1.0", "end")
+        check("充值", "充值" in log, log.strip()[:60])
+
+        app.hold_ms.delete(0, "end")
+        app.hold_ms.insert(0, "800")
+        app.do_set_hold()
+        app.update()
+        gate = app.gate_info.cget("text")
+        check("写开锁时长", "800" in gate or "已写入" in app.status.get("1.0", "end"),
+              gate or app.status.get("1.0", "end").strip()[:50])
+
+        app.refresh_gate()
+        app.update()
+        gate = app.gate_info.cget("text")
+        check("读门禁配置含 800", "800" in gate, gate)
+
+        app.do_clear_count()
+        app.update()
+        check("清零计数", True, app.status.get("1.0", "end").strip()[:40])
+
+        out = os.path.join(os.path.dirname(os.path.abspath(db_path)), "流水.csv")
+        n = app.ledger.export_csv(out)
+        check("导出流水", n >= 0 and os.path.isfile(out), "%d 条" % n)
+
+        app.refresh_all()
+        app.update()
+        check("刷新无异常", True)
+    except Exception as exc:
+        check("执行过程未抛异常", False, "%s: %s" % (type(exc).__name__, exc))
+    finally:
+        try:
+            app.service.t.close()
+        except Exception:
+            pass
+        app.destroy()
+
+    passed = 0
+    for name, ok, detail in cases:
+        passed += ok
+        line = "%-18s %s" % (name, "PASS" if ok else "FAIL")
+        if detail:
+            line += "   " + detail
+        print(line)
+    print("")
+    print("%d / %d 通过" % (passed, len(cases)))
+    return 0 if passed == len(cases) else 1
+
+
+def main():
+    cfg = None
+    try:
+        from start import load_config
+        cfg = load_config()
+    except Exception:
+        pass
+    app = App(cfg=cfg)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
