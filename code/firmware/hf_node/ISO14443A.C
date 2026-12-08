@@ -1,5 +1,5 @@
 //#include <reg52.h>
-#include <STC12C5A60S2.h>
+#include "STC12C5A60S2.h"
 #include <absacc.h>
 #include <string.h>
 #include "main.h"

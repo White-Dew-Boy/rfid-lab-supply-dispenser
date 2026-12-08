@@ -15,7 +15,7 @@
  * ISP_DATA 等名字自行声明，同一地址重复定义会编译报错。
  */
 
-#include <REG52.H>
+#include "REG52.H"
 
 /* P4 口与第二功能切换 */
 sfr P4     = 0xC0;

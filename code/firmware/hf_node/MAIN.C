@@ -34,21 +34,6 @@ struct TranSciveBuffer{unsigned char MfCommand;
 					  
 					  
 
-/////////////////////////////////////////////////////////////////////
-// 钱包命令原型，实现在文件末尾
-/////////////////////////////////////////////////////////////////////
-char WalletIsValueBlock(void);
-char WalletAuthBlock(void);
-void WalletLoadBalance(void);
-void WalletStoreAmount(void);
-void WalletParseFrame(void);
-char WalletOpenBlock(void);
-void ComWalletPay(void);
-void ComWalletTop(void);
-void ComWalletRead(void);
-void ComWalletInit(void);
-void ComWalletProfile(void);
-
 void delay(unsigned int i)
 {
    unsigned char j;
@@ -198,17 +183,6 @@ void main( )
                         ComGetUIDSR4K();             break; 
                      case 0x050A:
                         ComProtectSR4K();            break; 
-
-                     case 0x0601:
-                        ComWalletPay();              break;
-                     case 0x0602:
-                        ComWalletTop();              break;
-                     case 0x0603:
-                        ComWalletRead();             break;
-                     case 0x0604:
-                        ComWalletInit();             break;
-                     case 0x0605:
-                        ComWalletProfile();          break;
 
                      case 0x1000:
                         ComISO15693_Inventory16();   break;
@@ -392,14 +366,28 @@ void ComPcdAntenna()
 void ComRequestA()
 {
     unsigned char atq[2];
-	char status;
-	status = PcdRequest(g_cReceBuf[6], atq);
-	if (status != MI_OK)
-	{    status = PcdRequest(g_cReceBuf[6], atq);   }
+    char first_status;
+    char status;
+
+    first_status = PcdRequest(g_cReceBuf[8], atq);
+    status = first_status;
+    if (status != MI_OK)
+    {
+        status = PcdRequest(g_cReceBuf[8], atq);
+    }
+
     if (status == MI_OK)
-    {    AnswerOk(atq,2);     }
+    {
+        AnswerOk(atq, 2);
+    }
+    else if (first_status == (char)MI_NOTAGERR && status == (char)MI_NOTAGERR)
+    {
+        AnswerErr(FAULT20);
+    }
     else
-    {    AnswerErr(FAULT20);   }    	
+    {
+        AnswerErr(FAULT29);
+    }
 }
 
 /////////////////////////////////////////////////////////////////////
@@ -1387,326 +1375,4 @@ void Delay_50us(unsigned char _50us)
     unsigned char i;
 	while(_50us--)
 	for(i=0;i<25;i++);
-}
-
-
-
-
-/////////////////////////////////////////////////////////////////////
-// 课程设计新增：电子钱包原子交易
-//
-// 依据
-//   指导书 3.6.6 给出电子钱包四条指令与帧格式，并写明原固件的三处缺陷：
-//   减值时余额不足会回绕成 FE FF FF FF，钱反而变多；
-//   加值时超过上限会归零；
-//   两者都不做回读校验。
-//   原固件已有全部底层原语：0x0207 认证、0x0208 读块、0x0209 写块、
-//   0x020A 初始化钱包、0x020B 读余额、0x020C 减值、0x020D 加值、
-//   0x020F 传输。本段不重写这些原语，只在它们之上补业务约束。
-//
-// 参数位置沿用原工程约定
-//   g_cReceBuf[6]     块号
-//   g_cReceBuf[7..10] 金额，低位在前
-//   g_cReceBuf[0..15] 读块结果
-//
-// 内存约束
-//   原工程 DATA 段已用满 128 字节，本段所有变量放 idata，
-//   函数一律无形式参数、无局部变量，只用下面这组全局工作区。
-/////////////////////////////////////////////////////////////////////
-
-#define WALLET_BLOCK      4
-#define AUTH_BLOCK        5
-#define WALLET_VERSION    0x01
-
-#define FAULT_INSUFFICIENT 25       // 余额不足
-#define FAULT_NOTVALUE     26       // 目标块不是值块格式
-#define FAULT_VERIFY       27       // 回读与预期不符
-#define FAULT_OVERFLOW     28       // 加值后溢出
-
-idata unsigned char  g_cBlockNo;             // 本次操作块号
-idata unsigned char  g_cLoop;                // 通用循环量
-idata unsigned char  g_cSt;                  // 原语返回状态
-idata unsigned long  g_dwAmount;             // 本次操作金额
-idata unsigned long  g_dwOld;                // 操作前余额
-idata unsigned long  g_dwNew;                // 操作后应有余额
-idata unsigned char  g_cKey[6];              // 六字节密钥明文
-idata unsigned char  g_cCoded[12];           // 转换为 RC632 的十二字节格式
-idata unsigned char  g_cProfile[10];         // 附属信息入参备份
-
-/////////////////////////////////////////////////////////////////////
-// 校验 g_cReceBuf[0..15] 是否为合法的 Mifare 值块
-//
-// 合法值块的四段结构：值、反码、值、块号与反码块号，
-// 任何一段不符都不能做值块运算，否则减值结果不可预测。
-/////////////////////////////////////////////////////////////////////
-char WalletIsValueBlock(void)
-{
-    for (g_cLoop = 0; g_cLoop < 4; g_cLoop++)
-    {
-        if (g_cReceBuf[g_cLoop] != (unsigned char)(~g_cReceBuf[g_cLoop + 4])) { return 0; }
-        if (g_cReceBuf[g_cLoop] != g_cReceBuf[g_cLoop + 8])                   { return 0; }
-    }
-    if (g_cReceBuf[12] != g_cBlockNo)                                  { return 0; }
-    if (g_cReceBuf[13] != (unsigned char)(~g_cBlockNo))                { return 0; }
-    return 1;
-}
-
-/////////////////////////////////////////////////////////////////////
-// 用出厂密钥 A 认证 g_cBlockNo 所在扇区
-//
-// 复用 ComAuthentication 的调用链：ChangeCodeKey 做格式转换，
-// PcdAuthKey 把十二字节送进 RC632 的 FIFO，PcdAuthState 发起认证。
-/////////////////////////////////////////////////////////////////////
-char WalletAuthBlock(void)
-{
-    for (g_cLoop = 0; g_cLoop < 6; g_cLoop++) { g_cKey[g_cLoop] = 0xFF; }
-
-    if (MI_OK != ChangeCodeKey(g_cKey, g_cCoded))       { return MI_AUTHERR; }
-    if (MI_OK != PcdAuthKey(g_cCoded))                  { return MI_AUTHERR; }
-    return PcdAuthState(PICC_AUTHENT1A, g_cBlockNo, g_cSNR);
-}
-
-/////////////////////////////////////////////////////////////////////
-// 从 g_cReceBuf[0..3] 取金额到 g_dwOld
-/////////////////////////////////////////////////////////////////////
-void WalletLoadBalance(void)
-{
-    g_dwOld  = (unsigned long)g_cReceBuf[0];
-    g_dwOld |= ((unsigned long)g_cReceBuf[1] << 8);
-    g_dwOld |= ((unsigned long)g_cReceBuf[2] << 16);
-    g_dwOld |= ((unsigned long)g_cReceBuf[3] << 24);
-}
-
-/////////////////////////////////////////////////////////////////////
-// 把 g_dwAmount 写回 g_cReceBuf[0..3]，作为 PcdValue 的入参
-/////////////////////////////////////////////////////////////////////
-void WalletStoreAmount(void)
-{
-    g_cReceBuf[0] = (unsigned char)(g_dwAmount & 0xFF);
-    g_cReceBuf[1] = (unsigned char)((g_dwAmount >> 8) & 0xFF);
-    g_cReceBuf[2] = (unsigned char)((g_dwAmount >> 16) & 0xFF);
-    g_cReceBuf[3] = (unsigned char)((g_dwAmount >> 24) & 0xFF);
-}
-
-/////////////////////////////////////////////////////////////////////
-// 前置步骤：解析帧内块号与金额
-// 金额存在 g_cReceBuf[7..10]，先搬到全局，避免读块时被覆盖
-/////////////////////////////////////////////////////////////////////
-void WalletParseFrame(void)
-{
-    g_cBlockNo = g_cReceBuf[6];
-
-    g_dwAmount  = (unsigned long)g_cReceBuf[7];
-    g_dwAmount |= ((unsigned long)g_cReceBuf[8] << 8);
-    g_dwAmount |= ((unsigned long)g_cReceBuf[9] << 16);
-    g_dwAmount |= ((unsigned long)g_cReceBuf[10] << 24);
-}
-
-/////////////////////////////////////////////////////////////////////
-// 认证并读块，成功时 g_cReceBuf[0..15] 是本块内容
-/////////////////////////////////////////////////////////////////////
-char WalletOpenBlock(void)
-{
-    g_cSt = WalletAuthBlock();
-    if (MI_OK != g_cSt)                        { return FAULT22; }
-
-    g_cSt = PcdRead(g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                        { return FAULT23; }
-
-    if (!WalletIsValueBlock())                 { return FAULT_NOTVALUE; }
-    return 0;
-}
-
-/////////////////////////////////////////////////////////////////////
-// 0x0601 原子扣款
-//
-// 入参 块号 1 字节、金额 4 字节
-// 返回 新余额 4 字节
-//
-// 与原固件 0x020C 的差别在于前置比较与后置回读：
-// 先确认块是值块、再确认余额够、减值后回读比对。
-// 余额不足直接拒绝，不回绕；回读不符则报故障，由上位机决定重试。
-/////////////////////////////////////////////////////////////////////
-void ComWalletPay(void)
-{
-    WalletParseFrame();
-    if (g_cBlockNo < 1)                             { AnswerErr(FAULT11); return; }
-
-    g_cSt = WalletOpenBlock();
-    if (0 != g_cSt)                                 { AnswerErr(g_cSt); return; }
-
-    WalletLoadBalance();
-    if (g_dwOld < g_dwAmount)                       { AnswerErr(FAULT_INSUFFICIENT); return; }
-    g_dwNew = g_dwOld - g_dwAmount;
-
-    WalletStoreAmount();
-    g_cSt = PcdValue(PICC_DECREMENT, g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT24); return; }
-
-    g_cSt = PcdRead(g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT24); return; }
-
-    WalletLoadBalance();
-    if (g_dwOld != g_dwNew)                         { AnswerErr(FAULT_VERIFY); return; }
-
-    g_cReceBuf[0] = (unsigned char)(g_dwNew & 0xFF);
-    g_cReceBuf[1] = (unsigned char)((g_dwNew >> 8) & 0xFF);
-    g_cReceBuf[2] = (unsigned char)((g_dwNew >> 16) & 0xFF);
-    g_cReceBuf[3] = (unsigned char)((g_dwNew >> 24) & 0xFF);
-    AnswerOk(g_cReceBuf, 4);
-}
-
-/////////////////////////////////////////////////////////////////////
-// 0x0602 原子加值
-//
-// 入参 块号 1 字节、金额 4 字节
-// 返回 新余额 4 字节
-//
-// 指导书写明原固件加值超过上限会归零。这里先做无符号加法溢出判断，
-// 溢出直接拒绝，不写卡。
-/////////////////////////////////////////////////////////////////////
-void ComWalletTop(void)
-{
-    WalletParseFrame();
-    if (g_cBlockNo < 1)                             { AnswerErr(FAULT11); return; }
-
-    g_cSt = WalletOpenBlock();
-    if (0 != g_cSt)                                 { AnswerErr(g_cSt); return; }
-
-    WalletLoadBalance();
-    if (g_dwOld > (0xFFFFFFFFUL - g_dwAmount))      { AnswerErr(FAULT_OVERFLOW); return; }
-    g_dwNew = g_dwOld + g_dwAmount;
-
-    WalletStoreAmount();
-    g_cSt = PcdValue(PICC_INCREMENT, g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT24); return; }
-
-    g_cSt = PcdRead(g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT24); return; }
-
-    WalletLoadBalance();
-    if (g_dwOld != g_dwNew)                         { AnswerErr(FAULT_VERIFY); return; }
-
-    g_cReceBuf[0] = (unsigned char)(g_dwNew & 0xFF);
-    g_cReceBuf[1] = (unsigned char)((g_dwNew >> 8) & 0xFF);
-    g_cReceBuf[2] = (unsigned char)((g_dwNew >> 16) & 0xFF);
-    g_cReceBuf[3] = (unsigned char)((g_dwNew >> 24) & 0xFF);
-    AnswerOk(g_cReceBuf, 4);
-}
-
-/////////////////////////////////////////////////////////////////////
-// 0x0603 读钱包
-//
-// 入参 块号 1 字节
-// 返回 余额 4 字节 + 钱包块 16 字节
-//
-// 一帧同时给出余额和值块原文，上位机可以自己核对反码是否自洽，
-// 不必再发一次读块命令。
-/////////////////////////////////////////////////////////////////////
-void ComWalletRead(void)
-{
-    g_cBlockNo = g_cReceBuf[6];
-    if (g_cBlockNo < 1)                             { AnswerErr(FAULT11); return; }
-
-    g_cSt = WalletOpenBlock();
-    if (0 != g_cSt)                                 { AnswerErr(g_cSt); return; }
-
-    WalletLoadBalance();
-    for (g_cLoop = 0; g_cLoop < 4; g_cLoop++)
-    {   g_cReceBuf[16 + g_cLoop] = (unsigned char)(g_dwOld >> (8 * g_cLoop));   }
-
-    AnswerOk(g_cReceBuf, 20);
-}
-
-/////////////////////////////////////////////////////////////////////
-// 0x0604 初始化钱包
-//
-// 入参 块号 1 字节、初始金额 4 字节
-// 返回 无数据
-//
-// 先用 0x020A 的做法组装值块，再走 PcdWrite。
-// 写后回读，确认四段结构自洽且金额等于入参。
-/////////////////////////////////////////////////////////////////////
-void ComWalletInit(void)
-{
-    WalletParseFrame();
-    if (g_cBlockNo < 1)                             { AnswerErr(FAULT11); return; }
-    if (g_dwAmount > 0x7FFFFFFFUL)                  { AnswerErr(FAULT11); return; }
-
-    g_cSt = WalletAuthBlock();
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT22); return; }
-
-    g_cReceBuf[7]  = (unsigned char)(g_dwAmount & 0xFF);
-    g_cReceBuf[8]  = (unsigned char)((g_dwAmount >> 8) & 0xFF);
-    g_cReceBuf[9]  = (unsigned char)((g_dwAmount >> 16) & 0xFF);
-    g_cReceBuf[10] = (unsigned char)((g_dwAmount >> 24) & 0xFF);
-
-    g_cReceBuf[11] = (unsigned char)(~g_cReceBuf[7]);
-    g_cReceBuf[12] = (unsigned char)(~g_cReceBuf[8]);
-    g_cReceBuf[13] = (unsigned char)(~g_cReceBuf[9]);
-    g_cReceBuf[14] = (unsigned char)(~g_cReceBuf[10]);
-
-    g_cReceBuf[15] = g_cReceBuf[7];
-    g_cReceBuf[16] = g_cReceBuf[8];
-    g_cReceBuf[17] = g_cReceBuf[9];
-    g_cReceBuf[18] = g_cReceBuf[10];
-
-    g_cReceBuf[19] = g_cBlockNo;
-    g_cReceBuf[20] = (unsigned char)(~g_cBlockNo);
-    g_cReceBuf[21] = g_cBlockNo;
-    g_cReceBuf[22] = (unsigned char)(~g_cBlockNo);
-
-    g_cSt = PcdWrite(g_cBlockNo, &g_cReceBuf[7]);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT24); return; }
-
-    g_cSt = PcdRead(g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT24); return; }
-
-    if (!WalletIsValueBlock())                      { AnswerErr(FAULT_VERIFY); return; }
-    WalletLoadBalance();
-    if (g_dwOld != g_dwAmount)                      { AnswerErr(FAULT_VERIFY); return; }
-
-    AnswerCommandOk();
-}
-
-/////////////////////////////////////////////////////////////////////
-// 0x0605 写钱包附属信息
-//
-// 入参 块号 1 字节、权限 1 字节、卡类型 1 字节、工号 8 字节
-// 返回 无数据
-//
-// 附属信息单独占一块，与值块分开，避免值块运算覆盖。
-// 入参必须先备份：认证与读块都会改写 g_cReceBuf 的前 16 字节，
-// 而入参正好落在 g_cReceBuf[7..16]。
-// 写后回读，比对权限与卡类型两个关键字节。
-/////////////////////////////////////////////////////////////////////
-void ComWalletProfile(void)
-{
-    g_cBlockNo = g_cReceBuf[6];
-    if (g_cBlockNo < 1)                             { AnswerErr(FAULT11); return; }
-
-    for (g_cLoop = 0; g_cLoop < 10; g_cLoop++)
-    {   g_cProfile[g_cLoop] = g_cReceBuf[7 + g_cLoop];   }
-
-    g_cSt = WalletAuthBlock();
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT22); return; }
-
-    g_cSt = PcdRead(g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT23); return; }
-
-    for (g_cLoop = 0; g_cLoop < 10; g_cLoop++)
-    {   g_cReceBuf[g_cLoop] = g_cProfile[g_cLoop];   }
-    g_cReceBuf[10] = WALLET_VERSION;
-    for (g_cLoop = 11; g_cLoop < 16; g_cLoop++) { g_cReceBuf[g_cLoop] = 0x00; }
-
-    g_cSt = PcdWrite(g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT24); return; }
-
-    g_cSt = PcdRead(g_cBlockNo, g_cReceBuf);
-    if (MI_OK != g_cSt)                             { AnswerErr(FAULT24); return; }
-
-    if ((g_cReceBuf[0] != g_cProfile[0]) || (g_cReceBuf[1] != g_cProfile[1]))
-    {   AnswerErr(FAULT_VERIFY);  return;   }
-
-    AnswerCommandOk();
 }

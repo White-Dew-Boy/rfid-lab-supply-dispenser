@@ -16,6 +16,8 @@ Desktop.ini
 
 # Keil 本机设置和编译输出
 /code/firmware/hf_node/SL601F
+/code/firmware/hf_multi_node/out/
+/code/firmware/lf_node/out/
 /code/firmware/lock_node/out/
 *.[Oo][Bb][Jj]
 *.[Ll][Ss][Tt]

@@ -348,7 +348,14 @@ void cfg_inc_count(void)
 
 void Write_Sense(void)
 {
-	
+    bit single_register;
+
+    if (RX1_Buffer[6] > sizeof(RX1_Buffer) - 9)
+    {
+        return;
+    }
+    single_register = RX1_Buffer[2] == 0 && RX1_Buffer[4] == 0
+                   && RX1_Buffer[5] == 1 && RX1_Buffer[6] == 2;
     leng_w = (RX1_Buffer[6] + 7);
     Crc_return_data=cal_crc(RX1_Buffer, leng_w);  //取得将要发送数据的CRC值
 	Crc_buf[0]=((Crc_return_data >> 8)&0xff);  //取得CRC值的高8位
@@ -381,7 +388,7 @@ void Write_Sense(void)
 
 	         /* 课程设计新增：写 0x0080 开锁时长，2 字节，低位在前。
 	             全 0 视为非法，回落默认值。 */
-	         if(RX1_Buffer[0x03] == 0x80)
+	         if(single_register && RX1_Buffer[0x03] == 0x80)
 	         {
 	             cfg_buf[2] = RX1_Buffer[0x07];
 	             cfg_buf[3] = RX1_Buffer[0x08];
@@ -406,7 +413,7 @@ void Write_Sense(void)
 	         }
 
 	         /* 课程设计新增：写 0x0081 开锁次数，用于现场清零 */
-	         if(RX1_Buffer[0x03] == 0x81)
+	         if(single_register && RX1_Buffer[0x03] == 0x81)
 	         {
 	             cfg_buf[4] = RX1_Buffer[0x07];
 	             cfg_buf[5] = RX1_Buffer[0x08];
@@ -702,7 +709,7 @@ void Write_Sense(void)
 		  }
 
 		  //门禁模块
-	      if(RX1_Buffer[0x03] == 0x78)
+	      if(single_register && RX1_Buffer[0x03] == 0x78)
 	      {
 		   	  
 			if(mbus_buffer[0x02] == 0x01)
@@ -720,7 +727,7 @@ void Write_Sense(void)
 	          P4M1 = 0x00;
 			  P4M0 = 0x01;
 			  Relay =0;
-	          if(RX1_Buffer[0x08] == 0x01)
+	          if(RX1_Buffer[0x07] == 0x00 && RX1_Buffer[0x08] == 0x01)
 		     {
 		        Relay = 1;
 				/* 课程设计改动：保持时长由寄存器 0x0080 决定。
@@ -1333,7 +1340,8 @@ void Read_Sense(void)
 
 	         /* 课程设计新增：读 0x0080 起的配置寄存器。
 	            应答 6 字节：时长 2、次数 2、版本 2，均为低位在前。 */
-	         if(RX1_Buffer[0x03] == 0x80)
+	         if(RX1_Buffer[0x02] == 0 && RX1_Buffer[0x03] == 0x80
+                    && RX1_Buffer[0x04] == 0 && RX1_Buffer[0x05] == 3)
 	         {
 	             mbus_Sendbuf[0] = mbus_buffer[1];
 	             mbus_Sendbuf[1] = 0x03;

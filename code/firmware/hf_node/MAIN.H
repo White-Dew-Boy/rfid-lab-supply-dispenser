@@ -65,6 +65,7 @@ sbit     LCDEN		=    P2^2;
 #define  FAULT14  14                                      //…‰∆µª˘’æÀªµ
 
 #define  FAULT20  20                                      //—∞ø® ß∞
+#define  FAULT29  29   /* RF response error */
 #define  FAULT21  21                                      //ø®∏¥Œª ß∞‹
 #define  FAULT22  22                                      //√‹¬Î—È÷§ ß∞‹
 #define  FAULT23  23                                      //∂¡ø® ß∞‹
