@@ -288,8 +288,13 @@ class App(tk.Tk):
 
         self._sync_conn_fields()
 
-        self.status = tk.Text(self, height=4, wrap="word")
-        self.status.pack(fill="x", padx=10)
+        log_panel = ttk.Frame(self)
+        log_panel.pack(fill="x", padx=10)
+        self.status = tk.Text(log_panel, height=2, wrap="word")
+        log_scrollbar = ttk.Scrollbar(log_panel, orient="vertical", command=self.status.yview)
+        log_scrollbar.pack(side="right", fill="y")
+        self.status.pack(side="left", fill="x", expand=True)
+        self.status.configure(yscrollcommand=log_scrollbar.set)
 
     # ------------------------------------------------------------ 连接参数
     def is_wifi(self):
@@ -371,22 +376,26 @@ class App(tk.Tk):
 
         card = ttk.LabelFrame(f, text="低频领用卡", padding=10)
         card.pack(fill="x")
-        self.card_uid = ttk.Label(card, text="请将低频领用卡放在读卡区", font=FONT_UI_BIG)
+        row = ttk.Frame(card)
+        row.pack(side="right", anchor="s", padx=(8, 0))
+        details = ttk.Frame(card)
+        details.pack(side="left", fill="x", expand=True)
+        self.card_uid = ttk.Label(details, text="请将低频领用卡放在读卡区", font=FONT_UI_BIG)
         self.card_uid.pack(anchor="w")
-        self.card_info = ttk.Label(card, text="")
+        self.card_info = ttk.Label(details, text="")
         self.card_info.pack(anchor="w")
-        self.card_balance = ttk.Label(card, text="", font=FONT_UI_MID)
+        self.card_balance = ttk.Label(details, text="", font=FONT_UI_MID)
         self.card_balance.pack(anchor="w")
 
-        row = ttk.Frame(card)
-        row.pack(fill="x", pady=(8, 0))
         self._node_button(row, "读取领用卡", self.do_read_card).pack(side="left")
         self._node_button(row, "刷新余额", self.do_refresh_balance).pack(side="left", padx=6)
 
         goods = ttk.LabelFrame(f, text="在柜耗材（标签与柜格位置匹配）", padding=10)
-        goods.pack(fill="both", expand=True, pady=10)
+        goods.pack(fill="both", expand=True, pady=(8, 0))
+        goods.columnconfigure(0, weight=1)
+        goods.rowconfigure(1, weight=1)
         self.inventory_summary = ttk.Label(goods)
-        self.inventory_summary.pack(anchor="w", pady=(0, 6))
+        self.inventory_summary.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
         self.goods_tree = ttk.Treeview(
             goods, columns=("name", "price", "slot", "tag"),
@@ -399,18 +408,43 @@ class App(tk.Tk):
         self.goods_tree.column("price", width=100, anchor="center")
         self.goods_tree.column("slot", width=70, anchor="center")
         self.goods_tree.column("tag", width=150, anchor="center")
-        self.goods_tree.pack(fill="both", expand=True)
+        self.goods_tree.grid(row=1, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(goods, orient="vertical", command=self.goods_tree.yview)
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        self.goods_tree.configure(yscrollcommand=scrollbar.set)
 
         self.session_label = ttk.Label(goods, text="")
-        self.session_label.pack(anchor="w", pady=(6, 0))
+        self.session_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
         act = ttk.Frame(goods)
-        act.pack(fill="x", pady=(8, 0))
+        act.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self._node_button(act, "刷新柜内盘点", self.do_refresh_inventory).pack(side="left")
         self._node_button(act, "确认开柜", self.do_borrow).pack(side="left", padx=6)
         self._node_button(act, "关柜复盘", self.do_finish_borrow).pack(side="left")
 
     def _build_admin(self):
-        f = self.tab_admin
+        canvas = tk.Canvas(self.tab_admin, highlightthickness=0, borderwidth=0)
+        scrollbar = ttk.Scrollbar(self.tab_admin, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        f = ttk.Frame(canvas)
+        content = canvas.create_window(0, 0, window=f, anchor="nw")
+        f.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox(content)))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(content, width=event.width))
+
+        def scroll_admin(event):
+            if event.delta:
+                steps = max(1, abs(event.delta) // 120)
+                canvas.yview_scroll(-steps if event.delta > 0 else steps, "units")
+            return "break"
+
+        def show_focused_control(event):
+            widget = event.widget
+            top = widget.winfo_rooty() - canvas.winfo_rooty()
+            bottom = top + widget.winfo_height()
+            if top < 0 or bottom > canvas.winfo_height():
+                offset = top if top < 0 else bottom - canvas.winfo_height()
+                canvas.yview_moveto((canvas.canvasy(0) + offset) / f.winfo_height())
 
         issue = ttk.LabelFrame(f, text="发放低频领用卡", padding=10)
         issue.pack(fill="x")
@@ -484,9 +518,18 @@ class App(tk.Tk):
         self._node_button(row, "开柜次数清零", self.do_clear_count).pack(side="left", padx=6)
         self._node_button(row, "手动开柜", self.do_manual_open).pack(side="left", padx=6)
 
+        canvas.bind("<MouseWheel>", scroll_admin)
+        widgets = [f]
+        while widgets:
+            widget = widgets.pop()
+            widgets.extend(widget.winfo_children())
+            if not isinstance(widget, ttk.Combobox):
+                widget.bind("<MouseWheel>", scroll_admin)
+            if isinstance(widget, (ttk.Button, ttk.Entry, ttk.Combobox, ttk.Spinbox)):
+                widget.bind("<FocusIn>", show_focused_control)
+
     def _build_tags(self):
         table = ttk.Frame(self.tab_tags)
-        table.pack(fill="both", expand=True)
         self.tag_tree = ttk.Treeview(
             table, columns=("tag", "goods", "slot", "status", "seen"),
             show="headings", selectmode="browse")
@@ -500,7 +543,7 @@ class App(tk.Tk):
         scrollbar.pack(side="right", fill="y")
         self.tag_tree.configure(yscrollcommand=scrollbar.set)
         actions = ttk.Frame(self.tab_tags)
-        actions.pack(fill="x", pady=(8, 0))
+        actions.pack(side="bottom", fill="x", pady=(8, 0))
         ttk.Button(actions, text="刷新标签台账", command=self.refresh_tag_items).pack(side="left")
         ttk.Label(actions, text="退回柜格").pack(side="left", padx=(16, 4))
         self.return_slot = ttk.Combobox(
@@ -511,10 +554,10 @@ class App(tk.Tk):
         self.return_reason = ttk.Entry(actions, width=24)
         self.return_reason.pack(side="left")
         self._node_button(actions, "退回入库", self.do_return_tag).pack(side="left", padx=6)
+        table.pack(fill="both", expand=True)
 
     def _build_diagnostics(self):
         table = ttk.Frame(self.tab_diagnostics)
-        table.pack(fill="both", expand=True)
         self.inventory_details_tree = ttk.Treeview(
             table, columns=("slot", "uid", "status", "detail"),
             show="headings", selectmode="none")
@@ -529,7 +572,8 @@ class App(tk.Tk):
         self.inventory_details_tree.config(yscrollcommand=scrollbar.set)
         self.diagnostics_refresh_button = self._node_button(
             self.tab_diagnostics, "刷新柜内盘点", self.do_refresh_inventory)
-        self.diagnostics_refresh_button.pack(anchor="w", pady=(6, 0))
+        self.diagnostics_refresh_button.pack(side="bottom", anchor="w", pady=(6, 0))
+        table.pack(fill="both", expand=True)
 
     def _build_cards(self):
         f = self.tab_cards
@@ -544,14 +588,13 @@ class App(tk.Tk):
                                   ("balance", "本地余额", 90), ("enabled", "使用状态", 80)]:
             self.card_tree.heading(key, text=label)
             self.card_tree.column(key, width=width, anchor="w")
-        self.card_tree.pack(fill="both", expand=True)
-
         row = ttk.Frame(cards)
-        row.pack(fill="x", pady=(6, 0))
+        row.pack(side="bottom", fill="x", pady=(6, 0))
         self._node_button(row, "刷新", self.refresh_cards).pack(side="left")
         self._node_button(row, "启用", lambda: self.do_toggle_card(True)).pack(side="left", padx=6)
         self._node_button(row, "停用", lambda: self.do_toggle_card(False)).pack(side="left")
         ttk.Button(row, text="删除卡登记", command=self.do_delete_card).pack(side="left", padx=6)
+        self.card_tree.pack(fill="both", expand=True)
 
     def _build_ledger(self):
         sub = ttk.Notebook(self.tab_ledger)
