@@ -1,87 +1,143 @@
 # RFID 实验室耗材领用系统
 
-本项目使用 M1 卡作为电子钱包。学生刷卡并选择耗材后，上位机检查卡片登记状态和余额，扣款成功后向门禁节点发送开锁指令，并记录领用流水。
+课堂版使用两个柜格，每格放一包贴有 13.56 MHz 标签的耗材。学生刷 4 号节点的低频领用卡，在上位机选择在柜包装；上位机先盘点柜内标签、确认目标包装，再开柜一次。学生取走包装并关好柜门后点击复盘，系统按开柜前、关柜后的盘点结果判断包装是否被取走，扣减本地余额并记录流水。
+
+低频领用账户的余额保存在上位机 SQLite。高频标签提供耗材 UID。既有卡片登记、流水和管理员审计作为历史记录保留。
 
 ## 功能
 
-- 支持发卡、登记持卡人、查询卡内余额和充值。
-- 按预设单价扣款并开锁，余额不足时拒绝领用。
-- 读取和设置开锁时长，查询及清零开锁次数。
-- 使用 SQLite 保存卡片、耗材目录和流水，支持导出 CSV。
-- 管理员登录后可发卡、充值、管理卡台账和业务流水，管理操作保留审计记录。
+- 4 号低频节点按 `FF FF 0A` 读 125 kHz ID 卡，卡号保留完整 5 字节。
+- 2 号多路高频节点按 `0x11FF` 选路，再用 `0x0201` / `0x0202` 读取柜格标签 UID。
+- 管理员发低频卡、充值、启停卡、按柜格读取并绑定标签、查看待核对会话。
+- 普通使用者读取自己的卡与可用余额、查看在柜包装、选择并领用一包。
+- 领用会话持久化：开锁前占用金额，只发一次开锁；关柜复盘按同一会话结算一次。
+- 区分明确无卡、单次漏读、选路失败和链路掉线；错拿、多拿、移格、开锁应答丢失和进程中断进入待核对。
+- 使用 SQLite 保存卡台账、标签实例、领用会话、业务流水和管理员审计，支持导出 CSV。
+- 管理员账号密码登录，管理操作保留审计；低频卡、流水和审计沿用同一套权限检查。
 
 ## 仓库结构
 
 | 路径 | 内容 |
 | --- | --- |
-| [code/host](code/host/) | Python 上位机、Tkinter 界面、通信协议和链路自检工具 |
-| [code/simulator](code/simulator/) | 可独立启动的高频读卡和门禁 TCP 模拟节点 |
-| [code/firmware/hf_node](code/firmware/hf_node/) | 3 号高频读卡节点的 Keil C51 工程 |
-| [code/firmware/lock_node](code/firmware/lock_node/) | 12 号门禁节点的 Keil C51 工程，通过 Modbus RTU 控制继电器 |
+| [code/host](code/host/) | Python 上位机、Tkinter 界面、低频/高频/门禁协议、链路自检 |
+| [code/simulator](code/simulator/) | 可独立启动的低频、高频和门禁 TCP 模拟节点 |
+| [code/firmware](code/firmware/README.md) | 节点工程清单、协议和产物路径 |
+| [code/firmware/hf_node](code/firmware/hf_node/) | 3 号单路高频节点的 Keil C51 工程 |
+| [code/firmware/lock_node](code/firmware/lock_node/) | 12 号门禁节点的 Keil C51 工程，Modbus RTU 控制继电器 |
 | [code/tools](code/tools/) | 串口调试和固件维护脚本 |
-| [docs](docs/) | [课程设计报告](docs/RFID课程设计报告.md)、[设计计划](docs/课程设计计划.md)、[上位机权限设计](docs/设计-1.md)、[帧格式表](docs/帧格式表.md)和[课堂测试清单](docs/课堂测试清单.md) |
+| [docs](docs/) | [课程设计报告](docs/RFID课程设计报告.md)、[设计计划](docs/课程设计计划.md)、[设计-1](docs/设计-1.md)、[设计-2](docs/设计-2.md)、[帧格式表](docs/帧格式表.md)和[课堂测试清单](docs/课堂测试清单.md) |
+
+## 节点与固件
+
+| 节点 | 用途 | 固件来源 | 上位机协议 |
+| --- | --- | --- | --- |
+| 4 号低频 | 读领用卡 | [lf_node](code/firmware/lf_node/)，基于实训 1 的只读版本 | 请求 `FF FF 0A`，应答 5 字节卡号或单字节 `FF` |
+| 2 号多路高频 | 柜格盘点 | [hf_multi_node](code/firmware/hf_multi_node/)，基于实训 5 源码 | `0x11FF` 选路，回显 `AA BB 06 00 00 00 FF 11 通道 校验`；寻卡状态 20 为无标签，29 为射频异常 |
+| 12 号门禁 | 开柜 | [lock_node](code/firmware/lock_node/) | Modbus `0x0078` 开锁、`0x0080` 配置 |
+| 3 号单路高频 | 单格验证 | [hf_node](code/firmware/hf_node/) | `0x0201` / `0x0202`，寻卡状态 20 和 29 与多路节点一致 |
+
+固件工程及 HEX 输出路径见 [节点固件说明](code/firmware/README.md)。仓库交付源码，真机联调前从当前工程生成 HEX。原版高频固件会把多种寻卡失败都回成状态 20，自动结算应使用可区分无标签和射频异常的版本。
+
+串口统一为 `9600-8-N-1`，每个节点占一个 COM 口。Wi-Fi 模式只使用一个 AP，三个节点对上位机各提供一个 TCP 监听端口。课堂起始地址：
+
+| 节点 | 地址 |
+| --- | --- |
+| 4 号低频 | `192.168.0.162:4001` |
+| 2 号多路高频 | `192.168.0.160:4001` |
+| 12 号门禁 | `192.168.0.166:4001` |
+| 3 号单路高频（候选） | `192.168.0.161:4001` |
 
 ## 运行上位机
 
-在仓库根目录运行以下命令。图形界面需要带 Tkinter 和 Tcl/Tk 的 Python 3。窗口启动后等待连接节点。
+Windows 下双击项目根目录的 [start-host.cmd](start-host.cmd) 打开上位机。模拟联调时，也可以双击 [start-simulator.cmd](start-simulator.cmd)，在窗口内填好标签并点 **启动模拟**，再用上位机连接窗口给出的三个地址。
+
+在仓库根目录运行以下命令。图形界面需要带 Tkinter 和 Tcl/Tk 的 Python 3。
 
 ```powershell
 python code/host gui
 ```
 
-在窗口里填写节点地址或串口号，再点 **连接**。读卡器和柜门锁都返回有效应答后，程序将本次参数保存到本机的 `code/host/config.ini`，下次启动时会自动填入。首次启动时如果文件不存在，界面会先填入内置默认值。要修改地址，先点 **断开**。
-
-| 连接方式 | 设置 |
-| --- | --- |
-| Wi-Fi | 电脑与 12 号网卡加入 3 号网卡建立的热点，两块网卡启用 TCP 服务器。设置 `[net]` 下的 `mode = wifi`，并将 `hf_host` 和 `lock_host` 分别填为读卡节点和门禁节点的实际 `IP:端口`。 |
-| 有线串口 | 安装 `pyserial`，设置 `[net]` 下的 `mode = serial`，在 `[port]` 中填写两个节点对应的 COM 口。串口参数为 `9600-8-N-1`。 |
-
-有线串口模式所需的依赖可用以下命令安装。TCP 连接使用 Python 标准库。
+窗口顶部填写低频、柜内高频和柜门锁三组地址或串口号，再点 **连接**。三条链路都返回有效应答后，程序把参数保存到 `code/host/config.ini`。Wi-Fi 模式填写 `IP:端口`；串口模式填写三个 COM 口。串口依赖：
 
 ```powershell
 python -m pip install -r code/host/requirements.txt
 ```
 
-首次运行时，程序会在 `code/host/data/` 下创建本地台账。上位机默认进入普通模式，可刷卡查询余额和领用。首次使用管理功能前，在仓库根目录运行以下命令，按提示设置密码，再用窗口中的 **管理员登录** 进入管理模式。
+首次运行时在 `code/host/data/` 创建本地台账。管理功能首次使用前，在仓库根目录运行：
 
 ```powershell
 python code/host admin-init --user admin
 ```
 
-管理员可以在 **领用卡管理** 删除选中的卡登记，也可以在 **操作记录 → 业务记录** 删除选中的记录。删除卡登记时有待核对的写入需先完成核对。删除业务记录会更新列表、汇总和之后的 CSV 导出。两种删除都只操作本地台账，卡内余额不会变化，管理员操作记录中可查看删除记录。
+## 课堂操作顺序
 
-联调时可查看生效的网络配置，或运行使用临时台账的模拟自测。
+1. 管理员登录，在 **终端管理 → 发放低频领用卡** 读卡、填姓名学工号和初始余额。
+2. 把贴好标签的包装放入柜格，在 **柜格标签入库** 选择耗材和柜格，点 **读取柜格标签**，确认 UID 后 **确认入库**。两个柜格各登记一包。
+3. 退出管理，普通使用者在 **耗材领用** 点 **读取领用卡**，在在柜清单中选择一包，点 **确认开柜**。
+4. 取走选中的包装，关好柜门，点 **关柜复盘**。只有目标柜格确认已空、目标标签未出现在其他格、其余柜格与开柜前一致时才扣款；未取物会取消并释放占用。
+5. 出现错拿、多拿、移格、开锁应答丢失或程序中断时，会话进入 **待核对领用**。管理员现场核查后选择 **按原价结算** 或 **取消并释放**，并填写核对理由。
+
+退回已领用的原包装时，管理员在 **柜内标签台账** 选中该包装，把它放回空柜格，选择退回柜格并填写原因，再点 **退回入库**。系统复盘确认 UID 后恢复库存并记录审计，原领用流水和账户余额照常保留。
+
+## 命令行
 
 ```powershell
-python code/host/netcheck.py --scan
-python code/host/netcheck.py --selftest
+python code/host status
+python code/host lf-card
+python code/host items
+python code/host inventory
+python code/host borrow --tag 11111111
+python code/host finish --session <会话编号>
+python code/host sessions
+python code/host issue --name 张三 --staff 20240101 --balance 20
+python code/host recharge --amount 5
+python code/host bind --goods 1 --slot 1
+python code/host session-diff --session <会话编号>
+python code/host review-session --session <会话编号> --settle --note "现场核对已取走" --adjust EEEEEEEE=missing
+python code/host export --out 流水.csv
 python code/host selftest
 ```
 
-## 独立运行模拟节点
+`borrow` 默认在开柜后等待回车再复盘；加 `--no-wait` 只开柜并打印会话编号，之后可在退出或重启后用 `finish --session` 复盘。`session-diff` 显示开柜前后逐格差异；`review-session` 的 `--adjust` 用 `UID=missing` 登记缺失、`UID=柜格` 接受错位，多个用逗号分隔。管理子命令会交互式读取管理员密码，未登录或密码错误时返回非零且不执行写入。
 
-在仓库根目录运行以下命令，打开模拟节点窗口。可设置卡号、卡片状态和端口，再点 **启动模拟**。窗口会显示供上位机填写的两个地址。
+临时覆盖连接参数（写在子命令前面）：
 
 ```powershell
-python code/simulator --gui
+python code/host --serial status
+python code/host --lf-ip 192.168.0.162:4001 --hf-ip 192.168.0.160:4001 status
+python code/host --hf-mode single --hf-channels 1 status
 ```
 
-也可以在终端直接启动模拟节点。默认只监听本机的 `4101`（高频）和 `4102`（门禁）端口。
+## 模拟与自测
+
+不需要硬件即可跑完整业务：
+
+```powershell
+python code/host/netcheck.py --selftest
+python code/host selftest
+python code/host/rfid_proto.py
+python code/host/lock_proto.py
+python code/host/lf_proto.py
+```
+
+`netcheck.py --selftest` 覆盖低频卡号、按柜格盘点、正常领用、余额不足、未取物、错拿、多拿、移格、单次漏读、链路掉线、开锁应答丢失、重启恢复、重复复盘、约束、权限、旧库迁移和旧配置读取。
+
+启动独立模拟节点（默认低频 `4103`、高频 `4101`、门禁 `4102`）：
 
 ```powershell
 python code/simulator
+python code/simulator --gui
+python code/simulator --lf-uid A1B2C3D4E5 --slot1 11111111 --slot2 22222222
 ```
 
-另开一个终端启动上位机并连接模拟节点。命令行参数临时覆盖节点地址，端口以模拟器实际显示为准。
+模拟窗口启动后可随时放入或取出 1、2 号柜格标签。「低频应答状态」可在启动前设置，也可在运行时即时切换。另开终端连接模拟节点：
 
 ```powershell
-python code/host --tcp --hf-ip 127.0.0.1:4101 --lock-ip 127.0.0.1:4102 gui --real
+python code/host --tcp --lf-ip 127.0.0.1:4103 --hf-ip 127.0.0.1:4101 --lock-ip 127.0.0.1:4102 gui
 ```
 
-启动模拟器时可用 `--uid` 指定 8 位十六进制卡号，默认卡号为 `6920C896`。加 `--card blank` 可用钱包未初始化的卡测试首次发卡，加 `--card absent` 可模拟天线上无卡。
+模拟器的开锁计数沿用门禁节点 `0x0081`，可在 **柜门锁** 区刷新查看。
 
-```powershell
-python code/simulator --uid E9BBBE96 --card blank
-```
+## 真机验收状态
 
-默认模拟卡的卡内余额为 20 元。管理员登录后，在 **终端管理 → 发放领用卡** 读取待发放卡，填写持卡人信息和初始余额，再确认发卡。重新启动模拟器会重置模拟卡和门禁状态，本地台账仍保留已登记的 UID。
+已完成模拟节点和临时数据库验证，覆盖 R1–R7 的复现步骤：跨进程恢复与开柜、柜格集合缩减、连续射频异常、有会话或余额的删卡、会话期间手动开柜与入库、多拿后人工核对、开锁应答寄存器不符。真机尚未在本仓库执行，以下项目需要在课堂实验箱上逐项记录：低频实际卡号与无卡现象、两个高频通道的实际 UID 与读距、R3 整改固件的 20/29 样帧、门禁开锁计数、串口和 Wi-Fi 实际地址。验收记录填写在 [课堂测试清单](docs/课堂测试清单.md) 的「真机验收记录」一节。
