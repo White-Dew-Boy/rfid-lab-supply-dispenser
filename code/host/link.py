@@ -32,9 +32,11 @@ import socket
 import time
 
 if __package__:
+    from . import lf_proto as lf
     from . import lock_proto as lp
     from . import rfid_proto as rp
 else:
+    import lf_proto as lf
     import lock_proto as lp
     import rfid_proto as rp
 
@@ -149,22 +151,45 @@ def _crc_ok(frame):
     return crc[0] == (want & 0xFF) and crc[1] == ((want >> 8) & 0xFF)
 
 
+# ----------------------------------------------------------- 低频请求切分
+def lf_request_end(buf):
+    """
+    服务端用：从字节流里切一条低频读卡请求，返回结束下标，不够返回 None。
+
+    请求固定 FF FF 0A。低频应答没有帧头，不能按帧头切分，因此只在
+    模拟节点的服务端按固定 3 字节请求切分。
+    """
+    i = buf.find(lf.REQUEST)
+    if i < 0:
+        return None
+    return i + len(lf.REQUEST)
+
+
 # ----------------------------------------------------------------- 传输实现
 class SocketTransport:
     """
-    WiFi 传输：两个节点各一条 TCP 连接。
+    WiFi 传输：低频、高频和门禁三个节点各一条 TCP 连接。
 
-    接口与 service.SerialTransport 一致（open / close / name / xfer_hf /
-    xfer_lock），Service 层不需要知道底下是串口还是 WiFi。
+    接口与 service.SerialTransport 一致（open / close / name / xfer_lf /
+    xfer_hf / xfer_lock），Service 层不需要知道底下是串口还是 WiFi。
+    低频地址可以不配置，此时只有两个节点。
     """
 
-    def __init__(self, hf_addr, lock_addr, timeout=2.0):
+    def __init__(self, hf_addr, lock_addr, lf_addr=None, timeout=2.0,
+                 lf_timeout=None, lf_quiet=0.35):
         self.hf_addr = tuple(hf_addr)
         self.lock_addr = tuple(lock_addr)
+        self.lf_addr = tuple(lf_addr) if lf_addr else None
         self.timeout = float(timeout)
+        self.lf_timeout = float(lf_timeout) if lf_timeout else self.timeout
+        self.lf_quiet = float(lf_quiet)
         self.sh = None
         self.sl = None
-        self.name = "WiFi %s / %s" % (fmt_addr(self.hf_addr), fmt_addr(self.lock_addr))
+        self.sf = None
+        parts = [fmt_addr(self.hf_addr), fmt_addr(self.lock_addr)]
+        if self.lf_addr:
+            parts.append(fmt_addr(self.lf_addr))
+        self.name = "WiFi " + " / ".join(parts)
 
     # ---------------------------------------------------------------- 连接
     def open(self):
@@ -172,6 +197,8 @@ class SocketTransport:
         try:
             self._connect("hf")
             self._connect("lock")
+            if self.lf_addr:
+                self._connect("lf")
         except OSError:
             self.close()
             raise
@@ -180,20 +207,27 @@ class SocketTransport:
     def close(self):
         self._drop("hf")
         self._drop("lock")
+        self._drop("lf")
 
     def _sock(self, which):
-        return self.sh if which == "hf" else self.sl
+        return {"hf": self.sh, "lock": self.sl, "lf": self.sf}[which]
 
     def _addr(self, which):
-        return self.hf_addr if which == "hf" else self.lock_addr
+        return {"hf": self.hf_addr, "lock": self.lock_addr,
+                "lf": self.lf_addr}[which]
 
     def _connect(self, which):
-        sock = socket.create_connection(self._addr(which), timeout=self.timeout)
+        addr = self._addr(which)
+        if addr is None:
+            raise ConnectionError("未配置低频节点地址")
+        sock = socket.create_connection(addr, timeout=self.timeout)
         sock.settimeout(self.timeout)
         if which == "hf":
             self.sh = sock
-        else:
+        elif which == "lock":
             self.sl = sock
+        else:
+            self.sf = sock
         return sock
 
     def _ensure(self, which):
@@ -211,8 +245,10 @@ class SocketTransport:
                 pass
         if which == "hf":
             self.sh = None
-        else:
+        elif which == "lock":
             self.sl = None
+        else:
+            self.sf = None
 
     # ---------------------------------------------------------------- 收发
     def xfer_hf(self, frame):
@@ -226,6 +262,44 @@ class SocketTransport:
             return None if end is None else (0, end)
 
         return self._xfer("lock", frame, slicer)
+
+    def xfer_lf(self, frame=None):
+        """
+        发一次低频读卡请求，返回本轮收到的原始字节。
+
+        低频应答没有帧头。收到 5 字节即完整 UID；若先收到 1 字节 FF，
+        继续等到截止时间，避免把以 FF 开头的卡号误判为无卡。无卡时固件
+        只回一个 FF，因此收到首个字节后再等一个短的静默窗口即可结束。
+        """
+        if self.lf_addr is None:
+            raise ConnectionError("未配置低频节点地址")
+        frame = lf.build_request() if frame is None else frame
+        sock = self._ensure("lf")
+        deadline = time.time() + self.lf_timeout
+        buf = bytearray()
+        last_rx = time.time()
+        try:
+            sock.sendall(bytes(frame))
+            while not lf.complete(buf):
+                now = time.time()
+                left = deadline - now
+                if left <= 0:
+                    break
+                if buf and now - last_rx >= self.lf_quiet:
+                    break
+                sock.settimeout(min(0.2, max(0.02, left)))
+                try:
+                    chunk = sock.recv(64)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    raise ConnectionError("WiFi 连接被对端关闭（lf）")
+                buf.extend(chunk)
+                last_rx = time.time()
+            return bytes(buf)
+        except BaseException:
+            self._drop("lf")
+            raise
 
     def _xfer(self, which, frame, slicer):
         """

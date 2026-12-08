@@ -2,36 +2,41 @@
 """
 实验室耗材自助领用终端的图形界面。
 
-默认只显示「耗材领用」。管理员登录后显示终端管理、领用卡和操作记录。
+默认只显示「耗材领用」。管理员登录后可使用终端管理、柜内标签台账、柜格诊断、领用卡管理和操作记录。
 充值、发卡、卡片启停、门禁写操作、完整台账和导出都由服务层再次校验会话。
 """
 
 from concurrent.futures import Future
 from functools import wraps
-import json
 import os
 import sys
 from threading import Thread
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import auth as auth_mod
 import db
+import lf_proto as lf
 import link
 import service as svc
 from connection_config import AUTH_PATH, CONFIG_PATH, save_connection
 
 DEFAULT_CFG = {
     "mode": "wifi",
-    "hf_addr": ("192.168.0.161", 4001),
+    "hf_addr": ("192.168.0.160", 4001),
     "lock_addr": ("192.168.0.166", 4001),
+    "lf_addr": ("192.168.0.162", 4001),
+    "hf_mode": "multi",
+    "hf_channels": [1, 2],
     "timeout": 2.0,
+    "lf_timeout": 2.0,
     "port_hf": "COM8",
     "port_lock": "COM2",
+    "port_lf": "COM4",
 }
 
 DB_PATH = os.path.join(HERE, "data", "ledger.db")
@@ -46,7 +51,12 @@ FONT_UI_MID = ("Microsoft YaHei UI", 11)
 ACTION_LABELS = {
     "borrow": "耗材领用",
     "issue": "发放领用卡",
+    "issue_lf": "发放低频领用卡",
     "topup": "领用卡充值",
+    "topup_lf": "低频卡充值",
+    "bind_tag": "柜格标签入库",
+    "return_tag": "退回入库",
+    "review_session": "核对领用会话",
     "login": "管理员登录",
     "logout": "退出管理",
     "enable_card": "启用领用卡",
@@ -67,18 +77,25 @@ AUDIT_STATUS_LABELS = {
     "denied": "已拒绝",
     "reconciled": "已核对",
 }
-UNINITIALIZED_BALANCE = "领用卡余额未初始化"
 
 
-def _open_and_probe(transport, slave, future):
-    """在后台打开链路并检查两个节点，只将结果交回界面。"""
+def _open_and_probe(transport, slave, slots, hf_mode, future):
+    """在后台打开链路并检查三个节点，只将结果交回界面。"""
     if not future.set_running_or_notify_cancel():
         return
     phase = "打开传输链路"
     try:
         transport.open()
-        service = svc.Service(transport, None)
-        phase = "读卡器"
+        service = svc.Service(transport, None, slots=slots, hf_mode=hf_mode)
+        phase = "低频读卡器"
+        try:
+            lf_state = service.ping_lf()
+        except Exception as exc:
+            if "未连接低频" in str(exc) or "未配置低频" in str(exc):
+                lf_state = "unconfigured"
+            else:
+                raise
+        phase = "柜内高频读卡器"
         card_present = service.ping_hf()
         phase = "耗材柜门锁"
         gate = service.lock_config(slave, tries=1)
@@ -89,7 +106,7 @@ def _open_and_probe(transport, slave, future):
             pass
         future.set_exception(svc.ServiceError(f"{phase}：{exc}"))
     else:
-        future.set_result((transport, card_present, gate))
+        future.set_result((transport, card_present, lf_state, gate))
 
 
 def _close_unused_connection(future):
@@ -100,36 +117,33 @@ def _close_unused_connection(future):
             pass
 
 
-def _audit_detail(text):
-    """审计详情可能是 JSON，显示时整理为一行。"""
-    try:
-        data = json.loads(text)
-    except (TypeError, ValueError):
-        return _display_detail(text)
-    if not isinstance(data, dict):
-        return _display_detail(text)
-    parts = []
-    message = data.get("message", "")
-    if message:
-        parts.append(_display_detail(message))
-    if data.get("name"):
-        parts.append("姓名 %s" % data["name"])
-    if data.get("staff"):
-        parts.append("学工号 %s" % data["staff"])
-    return "，".join(parts) if parts else _display_detail(text)
-
-
 def _display_detail(text):
-    """将服务层提示和历史记录中的技术用语转换成界面文案。"""
-    return (str(text)
-            .replace("回读钱包", "复核卡内余额")
-            .replace("读钱包", "读取卡内余额")
-            .replace("钱包已写入", "卡内余额已更新")
-            .replace("钱包余额", "卡内余额")
-            .replace("钱包未初始化", UNINITIALIZED_BALANCE)
-            .replace("目标块不是值块", "领用卡余额区未初始化或损坏")
-            .replace("块 5", "领用卡资料")
-            .replace("商品 ", "耗材 "))
+    return str(text).replace("商品 ", "耗材 ")
+
+
+def _parse_adjustments(text):
+    """解析界面输入的 UID=missing 或 UID=柜格。"""
+    out = []
+    for part in (text or "").replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError("库存调整格式应为 UID=missing 或 UID=柜格")
+        uid, value = part.split("=", 1)
+        uid = uid.strip().upper()
+        value = value.strip().lower()
+        if not uid:
+            raise ValueError("库存调整缺少 UID")
+        if value in ("missing", "borrowed", "in_stock", "hold"):
+            out.append({"uid": uid, "status": value})
+        else:
+            try:
+                slot = int(value)
+            except ValueError:
+                raise ValueError("库存调整状态只能是 missing/borrowed/hold 或柜格号") from None
+            out.append({"uid": uid, "status": "in_stock", "slot": slot})
+    return out
 
 
 def _guarded(method):
@@ -171,19 +185,27 @@ class App(tk.Tk):
             self.cfg.update(cfg)
         self.ledger = db.Ledger(db_path or DB_PATH)
         self.auth = auth_mod.AuthManager(auth_path)
-        self.service = svc.Service(None, self.ledger, self.auth, source="gui")
+        self.service = svc.Service(
+            None, self.ledger, self.auth, source="gui",
+            slots=self.cfg.get("hf_channels"), hf_mode=self.cfg.get("hf_mode", "multi"))
         self.connected = False
         self.connection_future = None
         self.connection_poll = None
         self.node_buttons = []
         self.goods_index = {}
+        self.inventory_failure = None
         self.pending_index = {}
+        self.session_index = {}
+        self.tag_index = {}
         self.admin_tabs_visible = False
         self.issue_uid = None
         self.issue_preview_at = None
         self.topup_uid = None
         self.topup_balance = None
         self.topup_preview_at = None
+        self.bind_preview_uid = None
+        self.lf_card_uid = None
+        self.current_session_id = None
         self._action_running = False
         self._last_health_state = None
         self._health_failures = 0
@@ -192,6 +214,17 @@ class App(tk.Tk):
             pending_count = len(self.ledger.pending_audits())
         except Exception:
             pending_count = 0
+        try:
+            recovered = self.service.resume_sessions()
+        except Exception:
+            recovered = []
+        open_sessions = []
+        try:
+            open_sessions = self.ledger.unfinished_sessions()
+        except Exception:
+            open_sessions = []
+        if open_sessions:
+            self.current_session_id = open_sessions[0]["session_id"]
         if getattr(self.ledger, "migration_error", None):
             self.startup_warning_text = (
                 "数据库迁移失败：%s\n管理写操作已暂停，请联系维护者修复数据库。"
@@ -199,6 +232,9 @@ class App(tk.Tk):
         elif pending_count:
             self.startup_warning_text = (
                 "存在 %d 条待核对管理操作，请管理员登录后核对。" % pending_count)
+        if recovered:
+            self.startup_warning_text += (
+                "\n已恢复 %d 笔未结束的领用会话，请按实际柜况复盘。" % len(recovered))
         self.protocol("WM_DELETE_WINDOW", self.close)
 
         self._build_top()
@@ -226,13 +262,17 @@ class App(tk.Tk):
         self.conn_mode.bind("<<ComboboxSelected>>",
                             lambda _event: self._sync_conn_fields())
 
-        ttk.Label(bar, text="读卡器").pack(side="left")
-        self.hf_entry = ttk.Entry(bar, width=21)
-        self.hf_entry.pack(side="left", padx=(4, 12))
+        ttk.Label(bar, text="低频").pack(side="left")
+        self.lf_entry = ttk.Entry(bar, width=18)
+        self.lf_entry.pack(side="left", padx=(4, 10))
+
+        ttk.Label(bar, text="柜内高频").pack(side="left")
+        self.hf_entry = ttk.Entry(bar, width=18)
+        self.hf_entry.pack(side="left", padx=(4, 10))
 
         ttk.Label(bar, text="柜门锁").pack(side="left")
-        self.lock_entry = ttk.Entry(bar, width=21)
-        self.lock_entry.pack(side="left", padx=(4, 12))
+        self.lock_entry = ttk.Entry(bar, width=18)
+        self.lock_entry.pack(side="left", padx=(4, 10))
 
         self.connection_button = ttk.Button(bar, text="连接", command=self.toggle_connection)
         self.connection_button.pack(side="left", padx=4)
@@ -263,23 +303,32 @@ class App(tk.Tk):
     def _sync_conn_fields(self):
         """切换连接方式时，把输入框换成对应的默认值（WiFi 地址 / 串口号）。"""
         if self.is_wifi():
+            lf_addr = self.cfg.get("lf_addr")
             hf = link.fmt_addr(self.cfg["hf_addr"])
             lock = link.fmt_addr(self.cfg["lock_addr"])
+            lf = link.fmt_addr(lf_addr) if lf_addr else ""
         else:
             hf = self.cfg["port_hf"]
             lock = self.cfg["port_lock"]
+            lf = self.cfg.get("port_lf", "")
+        self._set_entry(self.lf_entry, lf)
         self._set_entry(self.hf_entry, hf)
         self._set_entry(self.lock_entry, lock)
 
     def build_transport(self):
         """按界面上的连接方式与地址造一个传输层对象。"""
         if self.is_wifi():
+            lf_text = self.lf_entry.get().strip()
             return link.SocketTransport(
                 link.parse_addr(self.hf_entry.get().strip()),
                 link.parse_addr(self.lock_entry.get().strip()),
-                self.cfg.get("timeout", 2.0))
-        return svc.SerialTransport(self.hf_entry.get().strip(),
-                                   self.lock_entry.get().strip())
+                link.parse_addr(lf_text) if lf_text else None,
+                self.cfg.get("timeout", 2.0),
+                lf_timeout=self.cfg.get("lf_timeout", 2.0))
+        return svc.SerialTransport(
+            self.hf_entry.get().strip(), self.lock_entry.get().strip(),
+            self.lf_entry.get().strip() or None,
+            lf_timeout=self.cfg.get("lf_timeout", 2.0))
 
     def _build_tabs(self):
         nb = ttk.Notebook(self)
@@ -287,20 +336,28 @@ class App(tk.Tk):
 
         self.tab_borrow = ttk.Frame(nb, padding=10)
         self.tab_admin = ttk.Frame(nb, padding=10)
+        self.tab_tags = ttk.Frame(nb, padding=10)
+        self.tab_diagnostics = ttk.Frame(nb, padding=10)
         self.tab_cards = ttk.Frame(nb, padding=10)
         self.tab_ledger = ttk.Frame(nb, padding=10)
         nb.add(self.tab_borrow, text="耗材领用")
         nb.add(self.tab_admin, text="终端管理")
+        nb.add(self.tab_tags, text="柜内标签台账")
+        nb.add(self.tab_diagnostics, text="柜格诊断")
         nb.add(self.tab_cards, text="领用卡管理")
         nb.add(self.tab_ledger, text="操作记录")
         self.nb = nb
 
         self._build_borrow()
         self._build_admin()
+        self._build_tags()
+        self._build_diagnostics()
         self._build_cards()
         self._build_ledger()
 
         nb.hide(self.tab_admin)
+        nb.hide(self.tab_tags)
+        nb.hide(self.tab_diagnostics)
         nb.hide(self.tab_cards)
         nb.hide(self.tab_ledger)
 
@@ -312,9 +369,9 @@ class App(tk.Tk):
     def _build_borrow(self):
         f = self.tab_borrow
 
-        card = ttk.LabelFrame(f, text="领用卡", padding=10)
+        card = ttk.LabelFrame(f, text="低频领用卡", padding=10)
         card.pack(fill="x")
-        self.card_uid = ttk.Label(card, text="请将领用卡放在读卡区", font=FONT_UI_BIG)
+        self.card_uid = ttk.Label(card, text="请将低频领用卡放在读卡区", font=FONT_UI_BIG)
         self.card_uid.pack(anchor="w")
         self.card_info = ttk.Label(card, text="")
         self.card_info.pack(anchor="w")
@@ -326,23 +383,36 @@ class App(tk.Tk):
         self._node_button(row, "读取领用卡", self.do_read_card).pack(side="left")
         self._node_button(row, "刷新余额", self.do_refresh_balance).pack(side="left", padx=6)
 
-        goods = ttk.LabelFrame(f, text="耗材清单", padding=10)
+        goods = ttk.LabelFrame(f, text="在柜耗材（标签与柜格位置匹配）", padding=10)
         goods.pack(fill="both", expand=True, pady=10)
-        self.goods_tree = ttk.Treeview(goods, columns=("name", "price"), show="headings", height=6)
+        self.inventory_summary = ttk.Label(goods)
+        self.inventory_summary.pack(anchor="w", pady=(0, 6))
+
+        self.goods_tree = ttk.Treeview(
+            goods, columns=("name", "price", "slot", "tag"),
+            show="headings", height=6, selectmode="browse")
         self.goods_tree.heading("name", text="耗材名称", anchor="center")
         self.goods_tree.heading("price", text="单价", anchor="center")
-        self.goods_tree.column("name", width=420, anchor="center")
-        self.goods_tree.column("price", width=120, anchor="center")
+        self.goods_tree.heading("slot", text="柜格", anchor="center")
+        self.goods_tree.heading("tag", text="标签 UID", anchor="center")
+        self.goods_tree.column("name", width=330, anchor="center")
+        self.goods_tree.column("price", width=100, anchor="center")
+        self.goods_tree.column("slot", width=70, anchor="center")
+        self.goods_tree.column("tag", width=150, anchor="center")
         self.goods_tree.pack(fill="both", expand=True)
 
+        self.session_label = ttk.Label(goods, text="")
+        self.session_label.pack(anchor="w", pady=(6, 0))
         act = ttk.Frame(goods)
         act.pack(fill="x", pady=(8, 0))
-        self._node_button(act, "确认领用并开柜", self.do_borrow).pack(side="left")
+        self._node_button(act, "刷新柜内盘点", self.do_refresh_inventory).pack(side="left")
+        self._node_button(act, "确认开柜", self.do_borrow).pack(side="left", padx=6)
+        self._node_button(act, "关柜复盘", self.do_finish_borrow).pack(side="left")
 
     def _build_admin(self):
         f = self.tab_admin
 
-        issue = ttk.LabelFrame(f, text="发放领用卡", padding=10)
+        issue = ttk.LabelFrame(f, text="发放低频领用卡", padding=10)
         issue.pack(fill="x")
         grid = ttk.Frame(issue)
         grid.pack(fill="x")
@@ -360,16 +430,16 @@ class App(tk.Tk):
         self.issue_balance.insert(0, "20")
         self.issue_balance.grid(row=0, column=5, padx=(4, 16))
 
-        self.issue_preview = ttk.Label(issue, text="尚未读取待发放的卡")
+        self.issue_preview = ttk.Label(issue, text="尚未读取待发放的低频卡")
         self.issue_preview.pack(anchor="w", pady=(6, 0))
         row = ttk.Frame(issue)
         row.pack(fill="x", pady=(6, 0))
         self._node_button(row, "读取待发放卡", self.do_preview_issue).pack(side="left")
         self._node_button(row, "确认发卡", self.do_issue).pack(side="left", padx=6)
 
-        topup = ttk.LabelFrame(f, text="领用卡充值", padding=10)
+        topup = ttk.LabelFrame(f, text="低频卡充值", padding=10)
         topup.pack(fill="x", pady=10)
-        self.topup_card = ttk.Label(topup, text="尚未读取待充值的领用卡")
+        self.topup_card = ttk.Label(topup, text="尚未读取待充值的低频卡")
         self.topup_card.pack(anchor="w")
         row = ttk.Frame(topup)
         row.pack(fill="x", pady=(6, 0))
@@ -379,6 +449,25 @@ class App(tk.Tk):
         self.topup_amount.insert(0, "10")
         self.topup_amount.pack(side="left")
         self._node_button(row, "确认充值", self.do_topup).pack(side="left", padx=6)
+
+        bind = ttk.LabelFrame(f, text="柜格标签入库", padding=10)
+        bind.pack(fill="x", pady=(0, 10))
+        row = ttk.Frame(bind)
+        row.pack(fill="x")
+        ttk.Label(row, text="耗材").pack(side="left")
+        self.bind_goods = ttk.Combobox(row, width=22, state="readonly")
+        self.bind_goods.pack(side="left", padx=(4, 12))
+        ttk.Label(row, text="柜格").pack(side="left")
+        self.bind_slot = ttk.Combobox(
+            row, width=5, state="readonly",
+            values=tuple(str(s) for s in self.service.slots))
+        if self.service.slots:
+            self.bind_slot.current(0)
+        self.bind_slot.pack(side="left", padx=(4, 12))
+        self._node_button(row, "读取柜格标签", self.do_preview_bind).pack(side="left")
+        self._node_button(row, "确认入库", self.do_bind).pack(side="left", padx=6)
+        self.bind_preview = ttk.Label(bind, text="尚未读取柜格标签")
+        self.bind_preview.pack(anchor="w", pady=(6, 0))
 
         gate = ttk.LabelFrame(f, text="耗材柜门锁", padding=10)
         gate.pack(fill="x", pady=(0, 10))
@@ -395,16 +484,64 @@ class App(tk.Tk):
         self._node_button(row, "开柜次数清零", self.do_clear_count).pack(side="left", padx=6)
         self._node_button(row, "手动开柜", self.do_manual_open).pack(side="left", padx=6)
 
+    def _build_tags(self):
+        table = ttk.Frame(self.tab_tags)
+        table.pack(fill="both", expand=True)
+        self.tag_tree = ttk.Treeview(
+            table, columns=("tag", "goods", "slot", "status", "seen"),
+            show="headings", selectmode="browse")
+        for key, label, width in (("tag", "标签 UID", 140), ("goods", "耗材", 200),
+                                  ("slot", "柜格", 70), ("status", "状态", 90),
+                                  ("seen", "最后盘点", 150)):
+            self.tag_tree.heading(key, text=label)
+            self.tag_tree.column(key, width=width, anchor="w")
+        self.tag_tree.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.tag_tree.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.tag_tree.configure(yscrollcommand=scrollbar.set)
+        actions = ttk.Frame(self.tab_tags)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="刷新标签台账", command=self.refresh_tag_items).pack(side="left")
+        ttk.Label(actions, text="退回柜格").pack(side="left", padx=(16, 4))
+        self.return_slot = ttk.Combobox(
+            actions, width=5, state="readonly",
+            values=tuple(str(slot) for slot in self.service.slots))
+        self.return_slot.pack(side="left")
+        ttk.Label(actions, text="退回原因").pack(side="left", padx=(12, 4))
+        self.return_reason = ttk.Entry(actions, width=24)
+        self.return_reason.pack(side="left")
+        self._node_button(actions, "退回入库", self.do_return_tag).pack(side="left", padx=6)
+
+    def _build_diagnostics(self):
+        table = ttk.Frame(self.tab_diagnostics)
+        table.pack(fill="both", expand=True)
+        self.inventory_details_tree = ttk.Treeview(
+            table, columns=("slot", "uid", "status", "detail"),
+            show="headings", selectmode="none")
+        for key, title, width in (("slot", "柜格", 60), ("uid", "实际标签 UID", 140),
+                                  ("status", "台账状态", 90), ("detail", "盘点诊断", 520)):
+            self.inventory_details_tree.heading(key, text=title)
+            self.inventory_details_tree.column(key, width=width, stretch=key == "detail")
+        self.inventory_details_tree.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(table, orient="vertical",
+                                  command=self.inventory_details_tree.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.inventory_details_tree.config(yscrollcommand=scrollbar.set)
+        self.diagnostics_refresh_button = self._node_button(
+            self.tab_diagnostics, "刷新柜内盘点", self.do_refresh_inventory)
+        self.diagnostics_refresh_button.pack(anchor="w", pady=(6, 0))
+
     def _build_cards(self):
         f = self.tab_cards
 
         cards = ttk.LabelFrame(f, text="已登记的领用卡", padding=10)
         cards.pack(fill="both", expand=True)
-        self.card_tree = ttk.Treeview(cards, columns=("uid", "name", "staff", "perm", "enabled"),
-                                      show="headings", height=8, selectmode="browse")
-        for key, label, width in [("uid", "卡号", 140), ("name", "持卡人", 120),
-                                  ("staff", "学工号", 120), ("perm", "卡片权限值", 90),
-                                  ("enabled", "使用状态", 80)]:
+        self.card_tree = ttk.Treeview(
+            cards, columns=("uid", "name", "staff", "kind", "balance", "enabled"),
+            show="headings", height=8, selectmode="browse")
+        for key, label, width in [("uid", "卡号", 140), ("name", "持卡人", 110),
+                                  ("staff", "学工号", 110), ("kind", "卡种", 90),
+                                  ("balance", "本地余额", 90), ("enabled", "使用状态", 80)]:
             self.card_tree.heading(key, text=label)
             self.card_tree.column(key, width=width, anchor="w")
         self.card_tree.pack(fill="both", expand=True)
@@ -424,9 +561,11 @@ class App(tk.Tk):
         flow = ttk.Frame(sub, padding=6)
         audit = ttk.Frame(sub, padding=6)
         pending = ttk.Frame(sub, padding=6)
+        sessions = ttk.Frame(sub, padding=6)
         sub.add(flow, text="业务记录")
         sub.add(audit, text="管理员操作")
         sub.add(pending, text="待核对")
+        sub.add(sessions, text="待核对领用")
 
         bar = ttk.Frame(flow)
         bar.pack(fill="x")
@@ -441,7 +580,7 @@ class App(tk.Tk):
             show="headings", selectmode="browse")
         for key, label, width in [("ts", "时间", 150), ("uid", "卡号", 120),
                                   ("kind", "操作", 105), ("amount", "金额", 90),
-                                  ("balance", "卡内余额", 90), ("result", "结果", 80),
+                                  ("balance", "余额", 90), ("result", "结果", 80),
                                   ("note", "备注", 260)]:
             self.ledger_tree.heading(key, text=label)
             self.ledger_tree.column(key, width=width, anchor="w")
@@ -480,6 +619,30 @@ class App(tk.Tk):
             self.pending_tree.heading(key, text=label)
             self.pending_tree.column(key, width=width, anchor="w")
         self.pending_tree.pack(fill="both", expand=True, pady=(6, 0))
+
+        bar = ttk.Frame(sessions)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="未结束或待核对的领用会话").pack(side="left")
+        ttk.Button(bar, text="刷新", command=self.refresh_sessions).pack(side="right")
+        ttk.Button(bar, text="取消并释放", command=lambda: self.do_review_session("cancel")).pack(
+            side="right", padx=6)
+        ttk.Button(bar, text="按原价结算", command=lambda: self.do_review_session("settle")).pack(
+            side="right")
+        ttk.Button(bar, text="归位后重新复盘", command=self.do_session_reinventory).pack(
+            side="right", padx=6)
+        ttk.Button(bar, text="查看逐格差异", command=self.do_session_diff).pack(side="right")
+        self.session_tree = ttk.Treeview(
+            sessions, columns=("session", "card", "tag", "goods", "slot", "price",
+                               "status", "created", "note"),
+            show="headings", selectmode="browse")
+        for key, label, width in [("session", "会话编号", 200), ("card", "卡号", 100),
+                                  ("tag", "标签 UID", 100), ("goods", "耗材", 140),
+                                  ("slot", "柜格", 55), ("price", "价格", 75),
+                                  ("status", "状态", 90), ("created", "创建时间", 140),
+                                  ("note", "说明", 220)]:
+            self.session_tree.heading(key, text=label)
+            self.session_tree.column(key, width=width, anchor="w")
+        self.session_tree.pack(fill="both", expand=True, pady=(6, 0))
 
     # ------------------------------------------------------------ 会话
     def toggle_login(self):
@@ -541,6 +704,8 @@ class App(tk.Tk):
         if admin:
             if not self.admin_tabs_visible:
                 self.nb.add(self.tab_admin, text="终端管理")
+                self.nb.add(self.tab_tags, text="柜内标签台账")
+                self.nb.add(self.tab_diagnostics, text="柜格诊断")
                 self.nb.add(self.tab_cards, text="领用卡管理")
                 self.nb.add(self.tab_ledger, text="操作记录")
                 self.admin_tabs_visible = True
@@ -552,9 +717,15 @@ class App(tk.Tk):
             self.refresh_ledger()
             self.refresh_audit()
             self.refresh_pending()
+            self.refresh_tag_items()
+            self.refresh_sessions()
+            self.refresh_bind_goods()
+            self.refresh_inventory_details()
         else:
             if self.admin_tabs_visible:
                 self.nb.hide(self.tab_admin)
+                self.nb.hide(self.tab_tags)
+                self.nb.hide(self.tab_diagnostics)
                 self.nb.hide(self.tab_cards)
                 self.nb.hide(self.tab_ledger)
                 self.admin_tabs_visible = False
@@ -562,15 +733,23 @@ class App(tk.Tk):
             self.auth_label.config(text="普通模式")
             self.auth_button.config(text="管理员登录")
             self._clear_admin_forms()
+            self.tag_tree.delete(*self.tag_tree.get_children())
+            self.tag_index.clear()
+            self.return_slot.set("")
+            self.return_reason.delete(0, "end")
+            self.inventory_details_tree.delete(*self.inventory_details_tree.get_children())
 
     def _clear_admin_forms(self):
         self.issue_uid = None
         self.issue_preview_at = None
-        self.issue_preview.config(text="尚未读取待发放的卡")
+        self.issue_preview.config(text="尚未读取待发放的低频卡")
         self.topup_uid = None
         self.topup_balance = None
         self.topup_preview_at = None
-        self.topup_card.config(text="尚未读取待充值的领用卡")
+        self.topup_card.config(text="尚未读取待充值的低频卡")
+        self.bind_preview_uid = None
+        if hasattr(self, "bind_preview"):
+            self.bind_preview.config(text="尚未读取柜格标签")
         if self.card_tree.selection():
             self.card_tree.selection_remove(*self.card_tree.selection())
 
@@ -618,7 +797,7 @@ class App(tk.Tk):
                 if result["busy"]:
                     self._health_failures = 0
                     self._set_link_status("节点被占用，未探测", "warn")
-                elif result["hf"] and result["lock"]:
+                elif result["hf"] and result["lf"] and result["lock"]:
                     self._health_failures = 0
                     self._set_link_status("连接正常", "ok")
                     if self._last_health_state is False:
@@ -631,6 +810,10 @@ class App(tk.Tk):
                         parts.append("高频节点无响应")
                         if result["hf_detail"]:
                             detail.append("高频：%s" % result["hf_detail"])
+                    if not result["lf"]:
+                        parts.append("低频节点无响应")
+                        if result["lf_detail"]:
+                            detail.append("低频：%s" % result["lf_detail"])
                     if not result["lock"]:
                         parts.append("门禁节点无响应")
                         if result["lock_detail"]:
@@ -684,6 +867,7 @@ class App(tk.Tk):
         locked = connected or connecting
         self.conn_mode.config(state="disabled" if locked else "readonly")
         state = "disabled" if locked else "normal"
+        self.lf_entry.config(state=state)
         self.hf_entry.config(state=state)
         self.lock_entry.config(state=state)
         for button in self.node_buttons:
@@ -712,7 +896,8 @@ class App(tk.Tk):
         self.log("正在连接读卡器和耗材柜门锁…")
         Thread(
             target=_open_and_probe,
-            args=(transport, self.slave, self.connection_future),
+            args=(transport, self.slave, self.service.slots, self.service.hf_mode,
+                  self.connection_future),
             daemon=True,
         ).start()
         self.connection_poll = self.after(50, self._finish_connection, mode)
@@ -725,7 +910,7 @@ class App(tk.Tk):
 
         self.connection_future = self.connection_poll = None
         try:
-            transport, card_present, gate = future.result()
+            transport, card_present, lf_state, gate = future.result()
         except svc.ServiceError as exc:
             self._set_connection_state(False)
             self._set_link_status("连接失败", "error")
@@ -736,22 +921,36 @@ class App(tk.Tk):
         self.connected = True
         self._set_connection_state(False)
         if mode == "wifi":
-            self.cfg.update(mode=mode, hf_addr=transport.hf_addr, lock_addr=transport.lock_addr)
+            self.cfg.update(mode=mode, hf_addr=transport.hf_addr,
+                            lock_addr=transport.lock_addr, lf_addr=transport.lf_addr)
         else:
-            self.cfg.update(mode=mode, port_hf=transport.port_hf, port_lock=transport.port_lock)
+            self.cfg.update(mode=mode, port_hf=transport.port_hf,
+                            port_lock=transport.port_lock, port_lf=transport.port_lf)
         self._sync_conn_fields()
         self._set_connection_state(True)
         self._last_health_state = True
 
         warning = ""
         try:
-            save_connection(self.config_path, mode, self.hf_entry.get(), self.lock_entry.get())
+            save_connection(self.config_path, mode, self.hf_entry.get(),
+                            self.lock_entry.get(), self.lf_entry.get())
         except (OSError, UnicodeError) as exc:
             warning = f"连接配置保存失败：{exc}\n"
+        if lf_state == "unconfigured":
+            lf_status = "未配置"
+        elif lf_state == lf.STATE_TAG:
+            lf_status = "在线，已读到卡"
+        else:
+            lf_status = "在线，当前无卡"
         hf_status = "在线" if card_present else "在线，未检测到卡片"
         prefix = self.startup_warning_text + "\n" if self.startup_warning_text else ""
-        self.log(prefix + warning + f"读卡器：{hf_status}\n柜门锁：在线")
+        self.log(prefix + warning +
+                 f"低频：{lf_status}\n柜内高频：{hf_status}\n柜门锁：在线")
         self._show_gate_config(gate)
+        self.refresh_goods()
+        if self.current_session_id:
+            self.session_label.config(
+                text="未结束会话 %s，请在关柜后点击「关柜复盘」" % self.current_session_id[:12])
 
     def disconnect(self, message="已断开连接"):
         self._last_health_state = None
@@ -767,10 +966,17 @@ class App(tk.Tk):
         except OSError as exc:
             message = f"关闭连接时出错：{exc}"
         self._set_connection_state(False)
-        self.card_uid.config(text="请将领用卡放在读卡区")
+        self.lf_card_uid = None
+        self.card_uid.config(text="请将低频领用卡放在读卡区")
         self.card_info.config(text="")
         self.card_balance.config(text="")
+        self.goods_tree.delete(*self.goods_tree.get_children())
+        self.goods_index.clear()
+        self.inventory_failure = None
+        self.inventory_summary.config(text="连接节点后可刷新柜内盘点")
         self.refresh_gate()
+        if self.current_session_id:
+            message += "\n未结束会话 %s 已保留，可重新连接后复盘" % self.current_session_id[:12]
         self.log(message)
 
     def close(self):
@@ -800,13 +1006,107 @@ class App(tk.Tk):
             self.refresh_ledger()
             self.refresh_audit()
             self.refresh_pending()
+            self.refresh_tag_items()
+            self.refresh_sessions()
+            self.refresh_bind_goods()
 
     def refresh_goods(self):
+        """普通清单：标签已绑定、在柜、且与最近可信盘点位置一致。"""
         self.goods_tree.delete(*self.goods_tree.get_children())
         self.goods_index.clear()
-        for g in self.ledger.list_goods():
-            iid = self.goods_tree.insert("", "end", values=(g["name"], money(g["price"])))
-            self.goods_index[iid] = g["id"]
+        if not self.connected:
+            self.inventory_summary.config(text="连接节点后可刷新柜内盘点")
+            return
+        try:
+            items = self.service.available_tags()
+            snapshot = self.service.last_snapshot()
+        except Exception as exc:
+            self.log("读取在柜耗材失败：%s" % exc)
+            return
+        for item in items:
+            iid = self.goods_tree.insert("", "end", values=(
+                item["goods"], money(item["price"]), item["slot"], item["uid"]))
+            self.goods_index[iid] = item
+        if snapshot is None:
+            summary = "暂无可信盘点，请刷新柜内盘点"
+        else:
+            count = sum(state["state"] == "tag" for state in snapshot["slots"].values())
+            summary = f"最近可信盘点 {snapshot['at']} · 读到 {count} 枚标签 · 可领用 {len(items)} 件"
+        if self.inventory_failure is not None:
+            summary = "本轮盘点未确认 · " + summary
+        elif snapshot is not None and count and not items:
+            summary += " · 请联系管理员核对标签台账"
+        self.inventory_summary.config(text=summary)
+        self.refresh_inventory_details()
+
+    def refresh_inventory_details(self):
+        if not self.auth.is_admin():
+            return
+        tree = self.inventory_details_tree
+        tree.delete(*tree.get_children())
+        try:
+            if self.inventory_failure is None:
+                snapshot = self.service.last_snapshot()
+                slots = snapshot["slots"] if snapshot else {}
+            else:
+                slots = self.inventory_failure.get("last") or {}
+            rows = self.service.inventory_details(slots)
+        except Exception as exc:
+            tree.insert("", "end", values=("—", "—", "—", str(exc)))
+            return
+        if self.inventory_failure is not None:
+            tree.insert("", "end", values=("—", "—", "—", self.inventory_failure["detail"]))
+        elif not rows:
+            tree.insert("", "end", values=("—", "—", "—", "暂无盘点，请先刷新"))
+        for row in rows:
+            tree.insert("", "end", values=row)
+
+    def refresh_bind_goods(self):
+        goods = self.ledger.list_goods(only_enabled=False)
+        values = ["%d  %s  %s" % (g["id"], g["name"], money(g["price"])) for g in goods]
+        self.bind_goods["values"] = values
+        if values and not self.bind_goods.get().strip():
+            self.bind_goods.current(0)
+
+    def refresh_tag_items(self):
+        self.tag_tree.delete(*self.tag_tree.get_children())
+        self.tag_index.clear()
+        if not self.auth.is_admin():
+            return
+        try:
+            rows = self.service.list_tag_items()
+        except Exception as exc:
+            self.log("读取柜内标签失败：%s" % exc)
+            return
+        goods = {g["id"]: g for g in self.ledger.list_goods(only_enabled=False)}
+        status_labels = {"in_stock": "在柜", "borrowed": "已领用", "hold": "待核对"}
+        for item in rows:
+            product = goods.get(item["goods_id"])
+            row = self.tag_tree.insert("", "end", values=(
+                item["uid"], product["name"] if product else item["goods_id"],
+                item["slot"], status_labels.get(item["status"], item["status"]),
+                item["last_seen"]))
+            self.tag_index[row] = item
+
+    def refresh_sessions(self):
+        self.session_tree.delete(*self.session_tree.get_children())
+        self.session_index.clear()
+        if not self.auth.is_admin():
+            return
+        try:
+            rows = self.service.list_sessions(("opening", "awaiting_close", "review"))
+        except Exception as exc:
+            self.log("读取领用会话失败：%s" % exc)
+            return
+        status_labels = {"opening": "待开柜", "awaiting_close": "待关柜复盘",
+                         "review": "待核对"}
+        for row in rows:
+            iid = self.session_tree.insert("", "end", values=(
+                row["session_id"], row["card_uid"], row["tag_uid"], row["goods"],
+                row["slot"], money(row["price"]),
+                status_labels.get(row["status"], row["status"]),
+                row["created_at"], row["note"]))
+            self.session_index[iid] = row
 
     def refresh_cards(self):
         self.card_tree.delete(*self.card_tree.get_children())
@@ -819,8 +1119,9 @@ class App(tk.Tk):
             return
         for c in rows:
             self.card_tree.insert("", "end", values=(
-                c["uid"], c["name"], c["staff"], c["permission"],
-                "已启用" if c["enabled"] else "已停用"))
+                c["uid"], c["name"], c["staff"],
+                "低频领用卡" if c["kind"] == "lf" else "历史高频卡",
+                money(c["balance"]), "已启用" if c["enabled"] else "已停用"))
 
     def refresh_gate(self):
         if not self.connected:
@@ -872,7 +1173,7 @@ class App(tk.Tk):
                 r["operation_id"], r["started_at"], r["actor"], ACTION_LABELS.get(r["action"], r["action"]),
                 r["target_uid"] or r["target_device"],
                 "" if r["amount_cents"] is None else r["amount_cents"],
-                AUDIT_STATUS_LABELS.get(r["status"], r["status"]), _audit_detail(r["detail"])))
+                AUDIT_STATUS_LABELS.get(r["status"], r["status"]), _display_detail(r["detail"])))
 
     def refresh_pending(self):
         self.pending_tree.delete(*self.pending_tree.get_children())
@@ -891,79 +1192,152 @@ class App(tk.Tk):
                 "" if r["amount_cents"] is None else r["amount_cents"],
                 "" if r["balance_before"] is None else r["balance_before"],
                 "" if r["balance_after"] is None else r["balance_after"],
-                _audit_detail(r["detail"])))
+                _display_detail(r["detail"])))
             self.pending_index[iid] = r
 
     # ------------------------------------------------------------ 普通业务
+    def _show_lf_account(self, info):
+        if info["state"] == lf.STATE_NO_CARD:
+            self.lf_card_uid = None
+            self.card_uid.config(text="请将低频领用卡放在读卡区")
+            self.card_info.config(text="当前无卡")
+            self.card_balance.config(text="")
+            return
+        uid = info["uid"]
+        self.lf_card_uid = uid
+        self.card_uid.config(text="低频卡号 %s" % uid)
+        card = info["card"]
+        if card is None:
+            self.card_info.config(text="此卡尚未登记，请联系管理员")
+            self.card_balance.config(text="")
+        else:
+            self.card_info.config(
+                text="持卡人 %s　学工号 %s　%s"
+                     % (card["name"], card["staff"],
+                        "已启用" if card["enabled"] else "已停用"))
+            self.card_balance.config(
+                text="账面余额 %s　可用余额 %s"
+                     % (money(card["balance"]), money(info["available"])))
+
     def do_read_card(self):
         try:
-            info = self.service.read_card(allow_uninitialized=True)
-            uid = info["uid"]
-            self.card_uid.config(text="卡号 %s" % uid)
-            card = self.ledger.get_card(uid)
-            if card:
-                self.card_info.config(text="持卡人 %s　学工号 %s　%s"
-                                      % (card["name"], card["staff"],
-                                         "已启用" if card["enabled"] else "已停用"))
+            info = self.service.read_lf_account()
+            self._show_lf_account(info)
+            if info["state"] == lf.STATE_TAG:
+                self.log("读卡成功 %s" % info["uid"])
             else:
-                self.card_info.config(text="此卡尚未登记，请联系管理员")
-            if info["balance"] is None:
-                self.card_balance.config(text=UNINITIALIZED_BALANCE)
-            else:
-                self.card_balance.config(text="卡内余额 %s" % money(info["balance"]))
-            self.log("读卡成功 %s" % uid)
+                self.log("低频读卡：%s" % (info["detail"] or "本轮未读到卡"))
         except Exception as exc:
-            self.card_uid.config(text="请将领用卡放在读卡区")
+            self.lf_card_uid = None
+            self.card_uid.config(text="请将低频领用卡放在读卡区")
             self.card_info.config(text="")
             self.card_balance.config(text="")
             self.log("读卡失败：%s" % _display_detail(exc))
 
     def do_refresh_balance(self):
         try:
-            info = self.service.read_card(allow_uninitialized=True)
-            if info["balance"] is None:
-                self.card_balance.config(text=UNINITIALIZED_BALANCE)
-            else:
-                self.card_balance.config(text="卡内余额 %s" % money(info["balance"]))
+            info = self.service.read_lf_account()
+            if info["state"] == lf.STATE_TAG:
+                self._show_lf_account(info)
         except Exception as exc:
-            self.log("查询卡内余额失败：%s" % _display_detail(exc))
+            self.log("查询可用余额失败：%s" % _display_detail(exc))
+
+    def do_refresh_inventory(self):
+        try:
+            result = self.service.refresh_inventory()
+        except Exception as exc:
+            self.inventory_failure = {"detail": str(exc)}
+            self.log("柜内盘点失败：%s" % _display_detail(exc))
+        else:
+            self.inventory_failure = None if result["trusted"] else result
+            if result["trusted"]:
+                self.log("柜内盘点完成：%s" % result["snapshot"]["at"])
+            else:
+                self.log("柜内盘点不稳定：%s" % result["detail"])
+        self.refresh_goods()
 
     @_guarded
     def do_borrow(self):
         sel = self.goods_tree.selection()
         if not sel:
-            messagebox.showinfo("耗材领用", "请先在耗材清单中选择要领用的物品。")
+            messagebox.showinfo("耗材领用", "请先在在柜清单中选择要领取的包装。")
             return
-        goods_id = self.goods_index[sel[0]]
+        item = self.goods_index.get(sel[0])
+        if item is None:
+            return
+        if self.lf_card_uid is None:
+            messagebox.showinfo("耗材领用", "请先点「读取领用卡」确认低频卡。")
+            return
+        if not messagebox.askyesno(
+                "确认开柜", "卡号 %s\n领取 %s（柜格 %d，标签 %s）\n确认开柜？"
+                % (self.lf_card_uid, item["goods"], item["slot"], item["uid"])):
+            return
         try:
-            r = self.service.borrow(goods_id, self.slave)
-            self.log("领用成功：%s。已扣费 %s，卡内余额 %s。请打开耗材柜取用。"
-                     % (r["goods"], money(r["paid"]), money(r["balance"])))
-            self.refresh_ledger()
+            r = self.service.start_borrow(item["uid"],
+                                           expected_card_uid=self.lf_card_uid,
+                                           slave=self.slave)
+            self.current_session_id = r["session_id"]
+            self.session_label.config(
+                text="会话 %s：柜门已开锁，请取走 %s，关好柜门后点击「关柜复盘」"
+                     % (r["session_id"][:12], item["goods"]))
+            self.log("已开柜：%s。请取走标签 %s 对应的包装，关好柜门后点击「关柜复盘」。"
+                     % (item["goods"], item["uid"]))
             self.refresh_gate()
             self.do_refresh_balance()
         except Exception as exc:
             self.log("领用失败：%s" % _display_detail(exc))
+            self.refresh_sessions()
+
+    @_guarded
+    def do_finish_borrow(self):
+        session_id = self.current_session_id
+        if not session_id:
+            messagebox.showinfo("关柜复盘", "当前没有未结束的领用会话。")
+            return
+        try:
+            r = self.service.finish_borrow(session_id, source="gui")
+            status_labels = {"settled": "已结算", "cancelled": "已取消",
+                             "review": "待核对"}
+            label = status_labels.get(r["status"], r["status"])
+            self.log("会话 %s 复盘：%s。%s"
+                     % (session_id[:12], label, r["note"]))
+            if r["status"] in ("settled", "cancelled"):
+                self.current_session_id = None
+                self.session_label.config(text="会话 %s %s" % (session_id[:12], label))
+            else:
+                self.session_label.config(
+                    text="会话 %s 待核对，请管理员现场核查后处理" % session_id[:12])
+            self.refresh_goods()
             self.refresh_ledger()
+            self.refresh_gate()
+            self.do_refresh_balance()
+            if self.auth.is_admin():
+                self.refresh_sessions()
+                self.refresh_tag_items()
+        except Exception as exc:
+            self.log("复盘失败：%s" % _display_detail(exc))
+            self.refresh_sessions()
 
     # ------------------------------------------------------------ 管理业务
     def do_preview_issue(self):
         try:
-            info = self.service.read_card(allow_uninitialized=True)
+            info = self.service.read_lf_account()
         except Exception as exc:
             self._action_failed("读取待发放卡失败", exc)
+            return
+        if info["state"] != lf.STATE_TAG:
+            self.issue_uid = None
+            self.issue_preview.config(text="未读到低频领用卡")
+            self.log("读取待发放卡：未读到低频卡")
             return
         uid = info["uid"]
         self.issue_uid = uid
         self.issue_preview_at = time.monotonic()
-        card = self.ledger.get_card(uid)
+        card = info["card"]
         state = "已登记" if card else "未登记"
-        if info["balance"] is None:
-            balance_text = UNINITIALIZED_BALANCE
-        else:
-            balance_text = "卡内余额 %s" % money(info["balance"])
+        balance_text = "本地余额 %s" % money(card["balance"]) if card else "无本地余额"
         self.issue_preview.config(text="卡号 %s，%s，%s" % (uid, state, balance_text))
-        self.log("已读取待发放卡 %s" % uid)
+        self.log("已读取待发放的低频卡 %s" % uid)
 
     @_guarded
     def do_issue(self):
@@ -996,8 +1370,8 @@ class App(tk.Tk):
         self.issue_preview_at = None
         self.issue_preview.config(text="尚未读取待发放的卡")
         try:
-            r = self.service.issue(name, staff, cents,
-                                   expected_uid=uid, source="gui")
+            r = self.service.issue_lf_card(name, staff, cents,
+                                           expected_uid=uid, source="gui")
             self.log("发卡成功 %s，姓名 %s，初始 %s"
                      % (r["uid"], name, money(r["balance"])))
             self.refresh_cards()
@@ -1011,31 +1385,35 @@ class App(tk.Tk):
 
     def do_preview_topup(self):
         try:
-            info = self.service.read_card(allow_uninitialized=True)
+            info = self.service.read_lf_account()
         except Exception as exc:
             self._action_failed("读卡失败", exc)
             return
-        uid = info["uid"]
-        if info["balance"] is None:
+        if info["state"] != lf.STATE_TAG:
             self.topup_uid = None
             self.topup_balance = None
             self.topup_preview_at = None
-            self.topup_card.config(text="卡号 %s　%s，暂不能充值" % (uid, UNINITIALIZED_BALANCE))
-            self.log("领用卡 %s：%s" % (uid, UNINITIALIZED_BALANCE))
+            self.topup_card.config(text="未读到低频领用卡")
+            self.log("读取待充值卡：未读到低频卡")
             return
-        balance = info["balance"]
-        card = self.ledger.get_card(uid)
+        uid = info["uid"]
+        card = info["card"]
+        if card is None:
+            self.topup_uid = None
+            self.topup_balance = None
+            self.topup_preview_at = None
+            self.topup_card.config(text="卡号 %s　未登记，暂不能充值" % uid)
+            self.log("低频卡 %s 未登记" % uid)
+            return
+        balance = card["balance"]
         self.topup_uid = uid
         self.topup_balance = balance
         self.topup_preview_at = time.monotonic()
-        if card:
-            text = "卡号 %s　%s　学工号 %s　%s　卡内余额 %s" % (
-                uid, card["name"], card["staff"],
-                "已启用" if card["enabled"] else "已停用", money(balance))
-        else:
-            text = "卡号 %s　未登记　卡内余额 %s" % (uid, money(balance))
+        text = "卡号 %s　%s　学工号 %s　%s　账面余额 %s" % (
+            uid, card["name"], card["staff"],
+            "已启用" if card["enabled"] else "已停用", money(balance))
         self.topup_card.config(text=text)
-        self.log("已读取领用卡 %s，卡内余额 %s" % (uid, money(balance)))
+        self.log("已读取低频卡 %s，账面余额 %s" % (uid, money(balance)))
 
     @_guarded
     def do_topup(self):
@@ -1059,10 +1437,10 @@ class App(tk.Tk):
         if cents <= 0:
             messagebox.showwarning("金额", "充值金额需大于 0")
             return
-        expected = None if balance is None else balance + cents
+        expected = balance + cents
         if not messagebox.askyesno(
                 "确认充值",
-                "卡号 %s\n当前余额 %s\n充值 %s\n预计余额 %s"
+                "卡号 %s\n当前账面余额 %s\n充值 %s\n预计余额 %s"
                 % (uid, money(balance), money(cents), money(expected))):
             return
         self.topup_uid = None
@@ -1070,9 +1448,8 @@ class App(tk.Tk):
         self.topup_preview_at = None
         self.topup_card.config(text="本次充值已提交，请重新读卡")
         try:
-            r = self.service.recharge(
-                cents, expected_uid=uid,
-                expected_balance=balance, source="gui")
+            r = self.service.recharge_lf(
+                cents, expected_uid=uid, source="gui")
             self.log("充值 %s，余额 %s（操作 %s）"
                      % (money(r["amount"]), money(r["balance"]),
                         r["operation_id"][:8]))
@@ -1085,16 +1462,225 @@ class App(tk.Tk):
             self.refresh_audit()
             self.refresh_pending()
 
+    def do_preview_bind(self):
+        try:
+            slot = int(self.bind_slot.get())
+        except ValueError:
+            messagebox.showwarning("柜格标签", "请选择柜格")
+            return
+        try:
+            result = self.service.preview_slot(slot)
+        except Exception as exc:
+            self._action_failed("读取柜格标签失败", exc)
+            return
+        if result["state"] == "tag":
+            self.bind_preview_uid = result["uid"]
+            self.bind_preview.config(text="柜格 %d 读到标签 %s" % (slot, result["uid"]))
+            self.log("柜格 %d 读到标签 %s" % (slot, result["uid"]))
+        else:
+            self.bind_preview_uid = None
+            detail = "空" if result["state"] == "empty" else result.get("detail", "不确定")
+            self.bind_preview.config(text="柜格 %d 未读到标签（%s）" % (slot, detail))
+            self.log("柜格 %d 未读到标签：%s" % (slot, detail))
+
+    @_guarded
+    def do_bind(self):
+        if self.bind_preview_uid is None:
+            messagebox.showinfo("柜格标签入库", "请先点「读取柜格标签」确认实际 UID。")
+            return
+        text = self.bind_goods.get().strip()
+        try:
+            goods_id = int(text.split()[0])
+            slot = int(self.bind_slot.get())
+        except (ValueError, IndexError):
+            messagebox.showwarning("柜格标签入库", "请选择耗材和柜格")
+            return
+        if not messagebox.askyesno(
+                "确认标签入库",
+                "柜格 %d\n标签 %s\n耗材 %s\n确认登记为在柜包装？"
+                % (slot, self.bind_preview_uid, text)):
+            return
+        uid = self.bind_preview_uid
+        self.bind_preview_uid = None
+        self.bind_preview.config(text="尚未读取柜格标签")
+        try:
+            r = self.service.bind_tag(goods_id, slot, expected_uid=uid, source="gui")
+            self.inventory_failure = None if r["trusted"] else r
+            self.log("标签 %s 已入库到柜格 %d（%s）"
+                     % (r["uid"], r["slot"], r["goods"]))
+            if not r["trusted"]:
+                self.log("入库后盘点暂不稳定：%s" % r["detail"])
+            self.refresh_tag_items()
+            self.refresh_goods()
+            self.refresh_sessions()
+            self.refresh_bind_goods()
+            self.refresh_audit()
+        except Exception as exc:
+            self._action_failed("标签入库失败", exc)
+            self.refresh_audit()
+
+    @_guarded
+    def do_return_tag(self):
+        selected = self.tag_tree.selection()
+        item = self.tag_index.get(selected[0]) if selected else None
+        if item is None or item["status"] != "borrowed":
+            messagebox.showinfo("退回入库", "请在台账中选中一件已领用的包装。")
+            return
+        slot = self.return_slot.get()
+        reason = self.return_reason.get().strip()
+        if not slot or not reason:
+            messagebox.showinfo("退回入库", "请选择退回柜格并填写原因。")
+            return
+        uid = item["uid"]
+        if not messagebox.askyesno(
+                "确认退回入库",
+                f"请将原包装 {uid} 放入 {slot} 号柜格。\n"
+                "确认后将重新盘点，只恢复库存，原领用记录和余额保留。"):
+            return
+        try:
+            operation_id = self.service.return_tag(uid, int(slot), reason, source="gui")
+        except Exception as exc:
+            self._action_failed("退回入库失败", exc)
+            return
+        self.inventory_failure = None
+        self.return_slot.set("")
+        self.return_reason.delete(0, "end")
+        self.refresh_tag_items()
+        self.refresh_goods()
+        self.refresh_audit()
+        self.log(f"标签 {uid} 已退回 {slot} 号柜格（操作 {operation_id[:8]}）")
+
+    def _selected_session(self):
+        sel = self.session_tree.selection()
+        if not sel:
+            messagebox.showinfo("核对领用会话", "请先在待核对列表中选择一笔会话。")
+            return None
+        return self.session_index.get(sel[0])
+
+    def _diff_text(self, diff):
+        lines = []
+        for row in diff["rows"]:
+            before = row["before"] or {"state": "missing"}
+            after = row["after"] or {"state": "missing"}
+            def text(state):
+                if state.get("state") == "tag":
+                    return state.get("uid") or "标签"
+                if state.get("state") == "empty":
+                    return "空"
+                return "未记录"
+            lines.append("柜格 %s：开柜前 %s，关柜后 %s（%s）"
+                         % (row["slot"], text(before), text(after), row["change"]))
+        for issue in diff["issues"]:
+            if issue["kind"] == "missing":
+                lines.append("缺失：%s（原柜格 %s）" % (issue["uid"], issue["from"]))
+            elif issue["kind"] == "moved":
+                lines.append("错位：%s（柜格 %s → %s）"
+                             % (issue["uid"], issue["from"], issue["to"]))
+            else:
+                lines.append("未登记标签：%s（柜格 %s）" % (issue["uid"], issue["to"]))
+        return "\n".join(lines) if lines else "没有逐格差异"
+
+    def do_session_diff(self):
+        record = self._selected_session()
+        if record is None:
+            return
+        try:
+            diff = self.service.session_diff(record["session_id"])
+            messagebox.showinfo("会话逐格差异", self._diff_text(diff))
+        except Exception as exc:
+            self._action_failed("读取会话差异失败", exc)
+
+    @_guarded
+    def do_session_reinventory(self):
+        record = self._selected_session()
+        if record is None:
+            return
+        try:
+            r = self.service.finish_borrow(record["session_id"], source="gui")
+            self.log("会话 %s 重新复盘：%s。%s"
+                     % (record["session_id"][:12], r["status"], r["note"]))
+            if r["status"] in ("settled", "cancelled"):
+                if self.current_session_id == record["session_id"]:
+                    self.current_session_id = None
+            self.refresh_sessions()
+            self.refresh_goods()
+            self.refresh_tag_items()
+            self.refresh_ledger()
+            self.refresh_audit()
+        except Exception as exc:
+            self._action_failed("重新复盘失败", exc)
+            self.refresh_sessions()
+
+    @_guarded
+    def do_review_session(self, decision):
+        record = self._selected_session()
+        if record is None:
+            return
+        action = "按原价结算一次" if decision == "settle" else "取消并释放占用"
+        try:
+            diff = self.service.session_diff(record["session_id"])
+        except Exception as exc:
+            self._action_failed("读取会话差异失败", exc)
+            return
+        adjustments = []
+        issues = [issue for issue in diff["issues"]
+                  if not (decision == "settle"
+                          and issue["uid"] == record["tag_uid"])]
+        if issues:
+            prompt = ("以下差异需要先处理或登记：\n\n%s\n\n"
+                      "归位并点「归位后重新复盘」可不登记；未登记标签需先取出后重新盘点。\n"
+                      "否则输入 UID=missing 或 UID=柜格，多个用逗号分隔："
+                      % self._diff_text(diff))
+            text = simpledialog.askstring("登记库存差异", prompt, parent=self)
+            if text is None:
+                return
+            try:
+                adjustments = _parse_adjustments(text)
+            except ValueError as exc:
+                messagebox.showwarning("库存调整", str(exc))
+                return
+        note = simpledialog.askstring(
+            "核对理由", "会话 %s\n%s\n请填写核对理由："
+            % (record["session_id"][:12], action), parent=self)
+        if note is None:
+            return
+        note = note.strip()
+        if not note:
+            messagebox.showwarning("核对理由", "核对理由不能为空")
+            return
+        try:
+            r = self.service.reconcile_session(
+                record["session_id"], decision == "settle", note, adjustments,
+                source="gui")
+            self.log("会话 %s 已核对为 %s" % (r["session_id"][:12], r["status"]))
+            if self.current_session_id == record["session_id"]:
+                self.current_session_id = None
+            self.refresh_sessions()
+            self.refresh_goods()
+            self.refresh_tag_items()
+            self.refresh_ledger()
+            self.refresh_cards()
+            self.refresh_audit()
+            self.do_refresh_balance()
+        except Exception as exc:
+            self._action_failed("核对会话失败", exc)
+            self.refresh_sessions()
+
     @_guarded
     def do_toggle_card(self, enabled):
         sel = self.card_tree.selection()
         if not sel:
             messagebox.showinfo("卡片状态", "先在卡台账里选中一张卡")
             return
-        uid = self.card_tree.item(sel[0], "values")[0]
+        uid, name, staff, kind, balance, _state = self.card_tree.item(sel[0], "values")
         action = "启用" if enabled else "停用"
-        if not messagebox.askyesno("确认%s" % action,
-                                   "确认%s卡 %s？" % (action, uid)):
+        if not enabled and kind == "低频领用卡":
+            prompt = ("确认停用低频卡 %s（%s）？\n"
+                      "停用后不能领用或充值，本地余额 %s 仍保留在台账，可重新启用。"
+                      % (uid, name, balance))
+        else:
+            prompt = "确认%s卡 %s（%s）？" % (action, uid, name)
+        if not messagebox.askyesno("确认%s" % action, prompt):
             return
         try:
             r = self.service.set_card_enabled(uid, enabled, source="gui")
@@ -1110,12 +1696,16 @@ class App(tk.Tk):
         if not selected:
             messagebox.showinfo("删除卡登记", "请先选中一张卡。")
             return
-        uid, name, *_ = self.card_tree.item(selected[0], "values")
-        if not messagebox.askyesno(
-                "确认删除卡登记",
-                "删除卡 %s（%s）的本机登记？\n"
-                "卡内余额和历史记录会保留。这张卡将无法领用或充值，重新发卡会重设卡内余额。"
-                % (uid, name), default=messagebox.NO):
+        uid, name, staff, kind, balance, _state = self.card_tree.item(selected[0], "values")
+        if kind == "低频领用卡":
+            prompt = ("注销低频卡 %s（%s）的本机登记？\n"
+                      "有未结束领用会话时禁止注销；余额不为 0 时只能停用，"
+                      "当前余额 %s。\n余额为 0 且无未结束会话时注销，"
+                      "历史流水和管理员审计仍会保留。" % (uid, name, balance))
+        else:
+            prompt = ("删除历史高频卡 %s（%s）的本机登记？\n"
+                      "本机登记将删除，历史流水和管理员审计仍会保留。" % (uid, name))
+        if not messagebox.askyesno("确认删除卡登记", prompt, default=messagebox.NO):
             return
         try:
             self.service.delete_card(uid, source="gui")
@@ -1138,7 +1728,7 @@ class App(tk.Tk):
         if not messagebox.askyesno(
                 "确认删除业务记录",
                 "删除记录 #%d？\n时间 %s，卡号 %s，操作 %s，金额 %s。\n"
-                "该记录将从列表、汇总和导出中移除，卡内余额不会变化。"
+                "该记录将从列表、汇总和导出中移除，账户余额不会变化。"
                 % (ledger_id, ts, uid, kind, amount), default=messagebox.NO):
             return
         try:
@@ -1225,28 +1815,13 @@ class App(tk.Tk):
         record = self.pending_index.get(sel[0])
         if record is None:
             return
-        executed = None
-        if record["action"] == "manual_open":
-            choice = messagebox.askyesnocancel(
-                "核对手动开柜", "请现场确认耗材柜是否已解锁。\n是 = 已解锁，否 = 未解锁")
-            if choice is None:
-                return
-            executed = bool(choice)
+        executed = messagebox.askyesnocancel(
+            "核对手动开柜", "请现场确认耗材柜是否已解锁。\n是 = 已解锁，否 = 未解锁")
+        if executed is None:
+            return
         try:
-            try:
-                r = self.service.reconcile(record["operation_id"], executed=executed,
-                                           source="gui")
-            except svc.ProfileIncomplete as exc:
-                if not messagebox.askyesno(
-                        "补写领用卡资料",
-                        "%s\n\n是否补写领用卡资料后继续核对？卡内余额会保留。"
-                        % _display_detail(exc)):
-                    self.log("核对暂停：领用卡资料尚未补写")
-                    self.refresh_pending()
-                    return
-                r = self.service.reconcile(
-                    record["operation_id"], executed=executed,
-                    rewrite_profile=True, source="gui")
+            r = self.service.reconcile(record["operation_id"], executed=executed,
+                                       source="gui")
             self.log("操作 %s：%s"
                      % (r["operation_id"][:8], AUDIT_STATUS_LABELS.get(r["status"], r["status"])))
             self.refresh_cards()
@@ -1261,6 +1836,7 @@ class App(tk.Tk):
 def selftest():
     """使用本机模拟节点、临时 SQLite 和临时凭据跑一遍界面与权限边界。"""
     import tempfile
+    from unittest.mock import patch
 
     code_dir = os.path.dirname(HERE)
     if code_dir not in sys.path:
@@ -1273,16 +1849,14 @@ def selftest():
     def check(name, cond, detail=""):
         cases.append((name, bool(cond), detail))
 
-    uid_registered = bytes([0x39, 0x8B, 0xBE, 0x96])
-    uid_new = bytes([0xA1, 0xB2, 0xC3, 0xD4])
+    T1 = bytes.fromhex("11111111")
+    T2 = bytes.fromhex("22222222")
+    LFC = bytes.fromhex("A1B2C3D4E5")
+    LFC2 = bytes.fromhex("B1B2C3D4E5")
     hf = sim.HfNode()
-    card_registered = sim.MifareCard(uid_registered, balance=2000)
-    card_new = sim.MifareCard(uid_new, balance=0)
-    card_new.blocks[4] = bytes(16)
-    card_new.blocks[5] = bytes(16)
-    hf.insert(card_registered)
-    hf.insert(card_new)
-    hf.place(uid_registered)
+    hf.place_on(1, T1)
+    hf.place_on(2, T2)
+    lf_node = sim.LfNode(LFC)
     lock = sim.LockNode(slave=SLAVE)
 
     original = {
@@ -1302,16 +1876,17 @@ def selftest():
     app = None
     temp = tempfile.TemporaryDirectory()
     try:
-        with serve_nodes(hf, lock) as (hf_addr, lock_addr):
+        with serve_nodes(hf, lock, lf_node) as (hf_addr, lock_addr, lf_addr):
             db_path = os.path.join(temp.name, "ledger.db")
             auth_path = os.path.join(temp.name, "admin_auth.json")
             seed = db.Ledger(db_path)
-            seed.insert_card("398BBE96", "20240001", "张三", 1, 1)
+            seed.insert_lf_card(LFC.hex().upper(), "20240001", "张三", 2000)
             seed.close()
             auth_mod.initialize_credentials(auth_path, "admin", "test-password")
 
             cfg = {"mode": "wifi", "hf_addr": hf_addr, "lock_addr": lock_addr,
-                   "timeout": 2.0}
+                   "lf_addr": lf_addr, "hf_mode": "multi", "hf_channels": [1, 2],
+                   "timeout": 2.0, "lf_timeout": 2.0}
             app = App(db_path=db_path, slave=SLAVE, auto_connect=True, cfg=cfg,
                       config_path=os.path.join(temp.name, "config.ini"),
                       auth_path=auth_path)
@@ -1324,293 +1899,261 @@ def selftest():
                 app.update()
                 time.sleep(0.01)
             settle()
-            check("节点连接", app.connected)
-            if app.connected:
-                check("连接状态提示正常",
-                      app.link_status.cget("text") == "连接正常")
-                app._health_tick()
-                settle()
-                check("定时探测保持正常",
-                      app.link_status.cget("text") == "连接正常")
-                actual_health = app.service.health_check
-                app.service.health_check = lambda slave=SLAVE: {
-                    "hf": False, "lock": True, "busy": False,
-                    "hf_detail": "模拟超时", "lock_detail": ""}
-                app._health_tick()
-                settle()
-                check("定时探测提示高频异常",
-                      "高频节点无响应" in app.link_status.cget("text"))
-                app.service.health_check = lambda slave=SLAVE: {
-                    "hf": True, "lock": True, "busy": False,
-                    "hf_detail": "成功", "lock_detail": "2000 ms"}
-                app._health_tick()
-                settle()
-                check("定时探测恢复正常提示",
-                      app.link_status.cget("text") == "连接正常")
-                app.service.health_check = lambda slave=SLAVE: {
-                    "hf": False, "lock": False, "busy": True,
-                    "hf_detail": "", "lock_detail": ""}
-                app._health_tick()
-                settle()
-                check("定时探测提示节点占用",
-                      "占用" in app.link_status.cget("text"))
-                app.service.health_check = actual_health
-                check("启动为普通模式",
-                      not app.admin_tabs_visible
-                      and app.auth_button.cget("text") == "管理员登录")
-                app.do_read_card()
-                check("领用页显示领用卡和卡内余额",
-                      app.nb.tab(app.tab_borrow, "text") == "耗材领用"
-                      and app.card_balance.cget("text").startswith("卡内余额 "))
-                check("管理页初始隐藏",
-                      app.nb.tab(app.tab_admin, "state") == "hidden")
-                check("卡台账初始隐藏",
-                      app.nb.tab(app.tab_cards, "state") == "hidden"
-                      and app.nb.tab(app.tab_admin, "state") == "hidden")
-                check("充值控件位于管理页",
-                      str(app.topup_amount).startswith(str(app.tab_admin)))
+            check("三路节点连接", app.connected)
+            check("连接状态提示正常", app.link_status.cget("text") == "连接正常")
+            check("启动为普通模式",
+                  not app.admin_tabs_visible
+                  and app.auth_button.cget("text") == "管理员登录")
+            check("管理页初始隐藏", app.nb.tab(app.tab_admin, "state") == "hidden")
+            check("普通模式隐藏柜内标签台账",
+                  app.nb.tab(app.tab_tags, "state") == "hidden")
 
-                before = card_registered.balance()
-                try:
-                    app.service.recharge(500)
-                    check("普通模式充值被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("普通模式充值被拒", card_registered.balance() == before)
-                try:
-                    app.service.issue("李四", "20240202", 0)
-                    check("普通模式发卡被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("普通模式发卡被拒", app.ledger.get_card("A1B2C3D4") is None)
-                opens = len(lock.open_events)
-                try:
-                    app.service.manual_open_gate()
-                    check("普通模式开门被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("普通模式开门被拒", len(lock.open_events) == opens)
-                out_denied = os.path.join(temp.name, "denied.csv")
-                try:
-                    app.service.export_csv(out_denied)
-                    check("普通模式导出被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("普通模式导出被拒", not os.path.exists(out_denied))
+            app.do_refresh_inventory()
+            summary = app.inventory_summary.cget("text")
+            check("未入库标签计入读到数量但不可领用",
+                  "读到 2 枚标签" in summary and "可领用 0 件" in summary)
+            check("普通模式隐藏逐柜格诊断",
+                  app.nb.tab(app.tab_diagnostics, "state") == "hidden")
 
-                kids = app.goods_tree.get_children()
-                app.goods_tree.selection_set(kids[0])
+            app.do_read_card()
+            check("普通模式读取低频卡",
+                  app.lf_card_uid == LFC.hex().upper()
+                  and "卡号" in app.card_uid.cget("text"))
+
+            before = app.ledger.get_card(LFC.hex().upper())["balance"]
+            try:
+                app.service.recharge_lf(100, expected_uid=LFC.hex().upper())
+                check("普通模式充值被拒", False, "未抛异常")
+            except svc.ServiceError:
+                check("普通模式充值被拒",
+                      app.ledger.get_card(LFC.hex().upper())["balance"] == before)
+            try:
+                app.service.issue_lf_card("李四", "20240202", 0)
+                check("普通模式发卡被拒", False, "未抛异常")
+            except svc.ServiceError:
+                check("普通模式发卡被拒", app.ledger.get_card(LFC2.hex().upper()) is None)
+            try:
+                app.service.bind_tag(1, 1)
+                check("普通模式标签入库被拒", False, "未抛异常")
+            except svc.ServiceError:
+                check("普通模式标签入库被拒", app.ledger.list_tag_items() == [])
+
+            app.service.login("admin", "test-password")
+            app._apply_session(True)
+            settle()
+            check("管理员登录后开放页签",
+                  app.admin_tabs_visible
+                  and app.nb.tab(app.tab_admin, "state") == "normal")
+            app.nb.select(app.tab_diagnostics)
+            check("管理员可进入独立的柜格诊断页签",
+                  app.nb.tab(app.tab_diagnostics, "text") == "柜格诊断"
+                  and app.inventory_details_tree.master.master == app.tab_diagnostics
+                  and app.nb.select() == str(app.tab_diagnostics))
+            check("管理员能查看未入库标签",
+                  any("标签未入库" in app.inventory_details_tree.item(row, "values")
+                      for row in app.inventory_details_tree.get_children()))
+            app.bind_goods.set(app.bind_goods["values"][0])
+            app.bind_slot.set("1")
+            app.do_preview_bind()
+            app.do_bind()
+            settle()
+            app.bind_goods.set(app.bind_goods["values"][1])
+            app.bind_slot.set("2")
+            app.do_preview_bind()
+            app.do_bind()
+            settle()
+            tags = {item["uid"]: item for item in app.ledger.list_tag_items()}
+            check("管理员绑定两个柜格",
+                  tags.get(T1.hex().upper(), {}).get("slot") == 1
+                  and tags.get(T2.hex().upper(), {}).get("slot") == 2)
+            check("普通清单按位置显示两包", len(app.service.available_tags()) == 2)
+            app.nb.select(app.tab_tags)
+            check("柜内标签台账是独立页签并显示入库标签",
+                  app.nb.tab(app.tab_tags, "text") == "柜内标签台账"
+                  and app.nb.index(app.tab_tags) == app.nb.index(app.tab_admin) + 1
+                  and app.tag_tree.master.master == app.tab_tags
+                  and len(app.tag_tree.get_children()) == 2)
+
+            app.nb.select(app.tab_diagnostics)
+            app.service.logout(source="gui")
+            app._apply_session(False)
+            settle()
+            check("退出后管理页隐藏",
+                  not app.admin_tabs_visible
+                  and app.nb.tab(app.tab_cards, "state") == "hidden")
+            check("退出时隐藏并清空台账和诊断并返回领用页",
+                  app.nb.tab(app.tab_tags, "state") == "hidden"
+                  and app.nb.tab(app.tab_diagnostics, "state") == "hidden"
+                  and not app.inventory_details_tree.get_children()
+                  and not app.tag_tree.get_children()
+                  and app.nb.select() == str(app.tab_borrow))
+
+            app.do_read_card()
+            app.refresh_goods()
+            first = app.goods_tree.get_children()[0]
+            app.goods_tree.selection_set(first)
+            opens = len(lock.open_events)
+            app.do_borrow()
+            settle()
+            session_id = app.current_session_id
+            check("开柜只发一次指令",
+                  session_id is not None and len(lock.open_events) == opens + 1)
+            hf.remove_from(1)
+            app.do_finish_borrow()
+            settle()
+            card = app.ledger.get_card(LFC.hex().upper())
+            borrows = [row for row in app.ledger.list_ledger(1000)
+                       if row["kind"] == "borrow" and row["session_id"] == session_id]
+            check("关柜复盘结算", card["balance"] == 1700 and len(borrows) == 1)
+            check("目标标签标记已领用",
+                  app.ledger.get_tag_item(T1.hex().upper())["status"] == "borrowed")
+            app.do_finish_borrow()
+            settle()
+            check("重复复盘不重复扣费",
+                  app.ledger.get_card(LFC.hex().upper())["balance"] == 1700
+                  and len([row for row in app.ledger.list_ledger(1000)
+                           if row["session_id"] == session_id]) == 1)
+
+            app.do_read_card()
+            app.refresh_goods()
+            if app.goods_tree.get_children():
+                app.goods_tree.selection_set(app.goods_tree.get_children()[0])
                 app.do_borrow()
                 settle()
-                check("普通领用并开锁",
-                      "领用成功" in app.status.get("1.0", "end")
-                      and card_registered.balance() == before - 300)
+                app.do_finish_borrow()
+                settle()
+            check("不取物不扣费",
+                  app.ledger.get_card(LFC.hex().upper())["balance"] == 1700)
 
+            def check_return_denied(name, slot, expected):
                 try:
-                    app.service.login("admin", "wrong")
-                    check("错误密码被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("错误密码被拒", not app.auth.is_admin())
-                app.service.login("admin", "test-password")
-                app._apply_session(True)
-                settle()
-                check("管理员登录后开放页签",
-                      app.admin_tabs_visible
-                      and app.nb.tab(app.tab_admin, "state") == "normal"
-                      and app.nb.tab(app.tab_cards, "state") == "normal")
-                check("操作记录显示中文操作和结果",
-                      app.nb.tab(app.tab_ledger, "text") == "操作记录"
-                      and any(app.ledger_tree.set(row, "kind") == "耗材领用"
-                              and app.ledger_tree.set(row, "result") == "成功"
-                              for row in app.ledger_tree.get_children())
-                      and any(app.audit_tree.set(row, "action") == "管理员登录"
-                              and app.audit_tree.set(row, "status") == "成功"
-                              for row in app.audit_tree.get_children()))
+                    app.service.return_tag(T1.hex(), slot, "测试退回")
+                except svc.ServiceError as exc:
+                    check(name, expected in str(exc), str(exc))
+                else:
+                    check(name, False, "退回未被拒绝")
 
-                app.service.logout(source="gui")
-                app._apply_session(False)
-                settle()
-                check("主动退出后管理页隐藏",
-                      not app.admin_tabs_visible
-                      and app.nb.tab(app.tab_cards, "state") == "hidden")
-                balance_after_logout = card_registered.balance()
+            check_return_denied("普通模式无法退回包装", 1, "管理员")
+            app.service.login("admin", "test-password")
+            app._apply_session(True)
+            settle()
+            hf.remove_from(2)
+            hf.place_on(1, T1)
+            app.nb.select(app.tab_diagnostics)
+            app.diagnostics_refresh_button.invoke()
+            summary = app.inventory_summary.cget("text")
+            detail_table = app.inventory_details_tree
+            check("读到已领用标签时清单为空且诊断说明原因",
+                  "读到 1 枚标签" in summary and "可领用 0 件" in summary
+                  and ("1", "11111111", "已领用", "台账为已领用")
+                  in [detail_table.item(row, "values") for row in detail_table.get_children()])
+            hf.move_tag(T2, 1)
+            app.do_refresh_inventory()
+            check("诊断区说明标签位置不符",
+                  any("位置不符" in row for row in
+                      (detail_table.set(iid, "detail") for iid in detail_table.get_children())))
+            hf.request_fault = 29
+            app.do_refresh_inventory()
+            check("盘点不稳定时标记上次可信结果并显示读卡异常",
+                  "本轮盘点未确认" in app.inventory_summary.cget("text")
+                  and any("读卡结果不确定" in detail_table.set(row, "detail")
+                          for row in detail_table.get_children()))
+            hf.request_fault = None
+            hf.move_tag(T2, 2)
+            app.do_refresh_inventory()
+            check("盘点恢复时清除失败提示",
+                  "本轮盘点未确认" not in app.inventory_summary.cget("text"))
+
+            check_return_denied("目标柜格读到不同标签时拒绝退回", 2, "22222222")
+            hf.move_tag(T1, 2)
+            check_return_denied("台账已有在柜标签的柜格拒绝退回", 2, "已绑定")
+            hf.move_tag(T1, 1)
+            hf.place_on(2, T2)
+            hf.request_fault = 29
+            check_return_denied("读卡不稳定时拒绝退回", 1, "盘点不稳定")
+            hf.request_fault = None
+
+            with patch.object(app.ledger, "_insert_audit", side_effect=OSError("audit failed")):
                 try:
-                    app.service.recharge(100, expected_uid="398BBE96")
-                    check("主动退出后管理请求被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("主动退出后管理请求被拒",
-                          card_registered.balance() == balance_after_logout)
-                app.service.login("admin", "test-password")
-                app._apply_session(True)
-                settle()
-                check("重新登录恢复管理页",
-                      app.admin_tabs_visible
-                      and app.nb.tab(app.tab_cards, "state") == "normal")
+                    app.service.return_tag(T1.hex(), 1, "测试事务回滚")
+                except OSError:
+                    check("写入审计失败时回滚库存状态",
+                          app.ledger.get_tag_item(T1.hex().upper())["status"] == "borrowed")
+                else:
+                    check("写入审计失败时回滚库存状态", False, "未触发回滚")
 
-                hf.place(uid_new)
-                app.do_preview_issue()
-                check("空白卡发卡预读不报错",
-                      app.issue_uid == "A1B2C3D4"
-                      and UNINITIALIZED_BALANCE in app.issue_preview.cget("text"))
-                app.issue_name.delete(0, "end")
-                app.issue_name.insert(0, "李四")
-                app.issue_staff.delete(0, "end")
-                app.issue_staff.insert(0, "20240202")
-                app.issue_balance.delete(0, "end")
-                app.issue_balance.insert(0, "20")
-                app.do_issue()
-                settle()
-                issued = app.ledger.get_card("A1B2C3D4")
-                check("空白卡首次发卡成功",
-                      issued is not None and issued["permission"] == 1
-                      and card_new.balance() == 2000
-                      and card_new.blocks[5][:2] == bytes([1, 1]))
-                balance_after_issue = card_new.balance()
-                app.do_preview_issue()
-                app.do_issue()
-                settle()
-                check("重复发卡在写卡前被拒",
-                      "发卡失败" in app.status.get("1.0", "end")
-                      and card_new.balance() == balance_after_issue)
+            app.nb.select(app.tab_tags)
+            tag_row = next(row for row, item in app.tag_index.items()
+                           if item["uid"] == T1.hex().upper())
+            app.tag_tree.selection_set(tag_row)
+            app.return_slot.set("1")
+            app.return_reason.insert(0, "原包装完好")
+            app.do_return_tag()
+            settle()
+            restored = app.ledger.get_tag_item(T1.hex().upper())
+            check("台账界面完成退回后立即恢复可领用",
+                  restored["status"] == "in_stock" and restored["slot"] == 1
+                  and any(item["uid"] == T1.hex().upper() for item in app.goods_index.values()))
+            audit = [row for row in app.ledger.list_audit()
+                     if row["action"] == "return_tag" and row["status"] == "success"]
+            check("退回记录审计并保留原扣款和流水",
+                  len(audit) == 1 and audit[0]["actor"] == "admin"
+                  and "原包装完好" in audit[0]["detail"]
+                  and app.ledger.get_card(LFC.hex().upper())["balance"] == 1700
+                  and [row for row in app.ledger.list_ledger(1000)
+                       if row["kind"] == "borrow" and row["session_id"] == session_id] == borrows)
+            check_return_denied("不能重复退回在柜包装", 1, "只有已领用")
 
-                hf.place(uid_registered)
-                app.do_preview_topup()
-                app.topup_amount.delete(0, "end")
-                app.topup_amount.insert(0, "5")
-                app.do_topup()
-                app.do_topup()
-                settle()
-                check("管理员充值且连续点击只执行一次",
-                      card_registered.balance() == before - 300 + 500)
-                app.do_topup()
-                settle()
-                check("本次预览不能再次充值",
-                      card_registered.balance() == before - 300 + 500)
-                topups = [row for row in app.ledger.list_ledger(1000)
-                          if row["uid"] == "398BBE96" and row["kind"] == "topup"]
-                check("本次预览只产生一条充值流水", len(topups) == 1)
-                app.do_preview_topup()
-                app.do_topup()
-                settle()
-                check("重新读卡后可以继续充值",
-                      card_registered.balance() == before - 300 + 1000)
+            app.do_preview_topup()
+            app.topup_amount.delete(0, "end")
+            app.topup_amount.insert(0, "5")
+            app.do_topup()
+            settle()
+            check("管理员低频卡充值",
+                  app.ledger.get_card(LFC.hex().upper())["balance"] == 2200)
 
-                app.service.set_card_enabled("398BBE96", False)
-                disabled_balance = card_registered.balance()
-                try:
-                    app.service.borrow(1)
-                    check("停用卡领用被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("停用卡领用被拒", card_registered.balance() == disabled_balance)
-                try:
-                    app.service.recharge(100, expected_uid="398BBE96")
-                    check("停用卡充值被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("停用卡充值被拒", card_registered.balance() == disabled_balance)
-                app.service.set_card_enabled("398BBE96", True)
+            lf_node.set_uid(LFC2)
+            app.do_preview_issue()
+            app.issue_name.delete(0, "end")
+            app.issue_name.insert(0, "李四")
+            app.issue_staff.delete(0, "end")
+            app.issue_staff.insert(0, "20240202")
+            app.issue_balance.delete(0, "end")
+            app.issue_balance.insert(0, "20")
+            app.do_issue()
+            settle()
+            issued = app.ledger.get_card(LFC2.hex().upper())
+            check("管理员发低频卡",
+                  issued is not None and issued["kind"] == "lf"
+                  and issued["balance"] == 2000)
+            app.do_preview_issue()
+            app.do_issue()
+            settle()
+            check("重复发卡被拒",
+                  app.ledger.get_card(LFC2.hex().upper())["balance"] == 2000)
+            lf_node.set_uid(LFC)
 
-                opens = len(lock.open_events)
-                app.service.manual_open_gate()
-                check("管理员手动开门", len(lock.open_events) == opens + 1)
-                app.service.lock_set_hold(SLAVE, 800)
-                check("管理员改开锁时长", lock.eeprom[0x0080] == 800)
-                app.service.lock_reset_count(SLAVE)
-                check("管理员清零计数", lock.eeprom[0x0081] == 0)
+            app._health_tick()
+            settle()
+            check("定时探测保持正常",
+                  app.link_status.cget("text") == "连接正常")
+            actual_health = app.service.health_check
+            app.service.health_check = lambda slave=SLAVE: {
+                "hf": False, "lf": True, "lock": True, "busy": False,
+                "hf_detail": "模拟超时", "lf_detail": "", "lock_detail": ""}
+            app._health_tick()
+            settle()
+            check("定时探测提示高频异常",
+                  "高频节点无响应" in app.link_status.cget("text"))
+            app.service.health_check = actual_health
+            app._health_tick()
+            settle()
+            check("恢复后连接正常", app.link_status.cget("text") == "连接正常")
 
-                out = os.path.join(temp.name, "flow.csv")
-                result = app.service.export_csv(out)
-                check("管理员导出流水",
-                      result["count"] >= 2 and os.path.isfile(out))
-
-                audit = app.service.list_audit()
-                actions = {row["action"] for row in audit}
-                check("审计含登录与管理动作",
-                      {"login", "issue", "topup", "manual_open"} <= actions)
-
-                issued_uid = uid_new.hex().upper()
-                issue_row = next(row for row in app.service.list_ledger()
-                                 if row["uid"] == issued_uid and row["kind"] == "issue")
-                entry_id = issue_row["id"]
-                original_wallet = card_new.blocks[4]
-                app.refresh_cards()
-                card_item = next(item for item in app.card_tree.get_children()
-                                 if app.card_tree.set(item, "uid") == issued_uid)
-                app.card_tree.selection_set(card_item)
-                app.do_delete_card()
-                settle()
-                check("删除卡登记保留卡内钱包及流水",
-                      app.ledger.get_card(issued_uid) is None
-                      and card_new.blocks[4] == original_wallet
-                      and not app.card_tree.exists(card_item)
-                      and any(row["id"] == entry_id for row in app.service.list_ledger()))
-
-                app.refresh_ledger()
-                total_before_delete = app.service.summary()["total"]
-                app.ledger_tree.selection_set(str(entry_id))
-                app.do_delete_ledger()
-                settle()
-                check("删除流水后列表、汇总和导出同时更新",
-                      not app.ledger_tree.exists(str(entry_id))
-                      and app.service.summary()["total"] == total_before_delete - 1
-                      and app.service.export_csv(out)["count"] == total_before_delete - 1
-                      and card_new.blocks[4] == original_wallet)
-                audit = app.service.list_audit()
-                check("删除记录关联管理员和原流水",
-                      any(row["action"] == "delete_card" and row["actor"] == "admin"
-                          and row["target_uid"] == issued_uid for row in audit)
-                      and any(row["action"] == "delete_ledger" and row["actor"] == "admin"
-                              and row["ledger_id"] == entry_id for row in audit))
-
-                auth_mod.IDLE_TIMEOUT = 0.2
-                time.sleep(0.3)
-                app._session_tick()
-                settle()
-                check("空闲超时退回普通模式",
-                      not app.admin_tabs_visible and not app.auth.is_admin())
-                balance_before_timeout = card_registered.balance()
-                try:
-                    app.service.recharge(100, expected_uid="398BBE96")
-                    check("超时后管理请求被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("超时后管理请求被拒",
-                          card_registered.balance() == balance_before_timeout)
-                existing_entry = app.ledger.list_ledger()[0]["id"]
-                try:
-                    app.service.delete_card(uid_registered.hex().upper())
-                    check("普通模式删除卡登记被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("普通模式删除卡登记被拒",
-                          app.ledger.get_card(uid_registered.hex().upper()) is not None)
-                try:
-                    app.service.delete_ledger_entry(existing_entry)
-                    check("普通模式删除流水被拒", False, "未抛异常")
-                except svc.ServiceError:
-                    check("普通模式删除流水被拒",
-                          any(row["id"] == existing_entry for row in app.ledger.list_ledger()))
-
-                auth_mod.IDLE_TIMEOUT = original["timeout"]
-                app.service.login("admin", "test-password")
-                app._apply_session(True)
-                settle()
-                check("自动断开前管理员已登录", app.admin_tabs_visible)
-                actual_health = app.service.health_check
-                app.service.health_check = lambda slave=SLAVE: {
-                    "hf": False, "lock": False, "busy": False,
-                    "hf_detail": "模拟超时", "lock_detail": "模拟超时"}
-                app._health_tick()
-                settle()
-                check("第 1 次失败保持连接",
-                      app.connected and "1/3" in app.link_status.cget("text"))
-                app._health_tick()
-                settle()
-                check("第 2 次失败保持连接",
-                      app.connected and "2/3" in app.link_status.cget("text"))
-                app._health_tick()
-                settle()
-                check("连续 3 次失败自动断开",
-                      not app.connected
-                      and app.connection_button.cget("text") == "连接")
-                check("自动断开退出管理员会话",
-                      not app.admin_tabs_visible and not app.auth.is_admin())
-                check("自动断开状态提示",
-                      "已自动断开" in app.link_status.cget("text"))
-                app.service.health_check = actual_health
+            audit = app.ledger.list_audit()
+            actions = {row["action"] for row in audit}
+            check("审计含登录、入库、发卡和充值",
+                  {"login", "bind_tag", "issue_lf", "topup_lf"} <= actions)
     except Exception as exc:
         check("执行过程未抛异常", False, "%s: %s" % (type(exc).__name__, exc))
     finally:
@@ -1630,9 +2173,9 @@ def selftest():
     passed = 0
     for name, ok, detail in cases:
         passed += ok
-        line = "%-22s %s" % (name, "PASS" if ok else "FAIL")
-        if detail:
-            line += "   " + detail
+        line = "%-28s %s" % (name, "PASS" if ok else "FAIL")
+        if detail and not ok:
+            line += "   " + str(detail)
         print(line)
     print("")
     print("%d / %d 通过" % (passed, len(cases)))

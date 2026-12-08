@@ -13,13 +13,17 @@ DATA_DIR = APP_DIR / "data"
 AUTH_PATH = DATA_DIR / "admin_auth.json"
 
 
-def save_connection(path, mode, hf, lock):
+def save_connection(path, mode, hf, lock, lf=None):
     path = Path(path)
     updates = {"net": {"mode": mode}}
     if mode == "wifi":
         updates["net"].update(hf_host=hf, lock_host=lock)
+        if lf:
+            updates["net"]["lf_host"] = lf
     else:
         updates["port"] = {"hf": hf, "lock": lock}
+        if lf:
+            updates["port"]["lf"] = lf
 
     try:
         with path.open(encoding="utf-8", newline="") as config:

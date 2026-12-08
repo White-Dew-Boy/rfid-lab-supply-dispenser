@@ -1,93 +1,74 @@
 # -*- coding: utf-8 -*-
-"""
-假串口：在内存里模拟 hf_node 与 lock_node，行为对齐固件实现
-
-用途
-  实验箱只在课堂开放，无法边写边测。本模块让上位机的完整流程
-  （寻卡、读钱包、扣款、余额不足、开锁、流水）在无硬件时跑通，
-  课堂现场只需把 serial_port 换成真实端口。
-
-对齐依据
-  hf_node 侧：命令码分派见 MAIN.C 第 98 行起，值块原语见 0x020A 至 0x020D，
-             新增命令 0x0601 至 0x0605 为本课设实现，帧格式见 rfid_proto。
-  lock_node 侧：Modbus 帧与 CRC 见固件 Write_Sense 与 crc.c，
-             寄存器 0x0080 与 0x0081 为本课设实现，帧格式见 lock_proto。
-
-模拟的物理约束
-  - 一张 M1 卡同一时刻只在一个读头上，拔卡后寻卡返回 FAULT20
-  - 值块余额不足返回 25，不写卡，不回绕
-  - 加值溢出返回 28
-  - 非值块格式的块做值块运算返回 26
-  - 开锁时长与次数存在模拟 EEPROM 里，掉电不丢
-"""
+"""低频读卡、柜内高频盘点和门禁节点模拟。"""
 
 from host import lock_proto as lp
 from host import rfid_proto as rp
 
 FAULT_NO_CARD = 20
-FAULT_AUTH = 22
-FAULT_READ = 23
-FAULT_WRITE = 24
 
 
-class MifareCard:
-    """一张 M1 卡。块 0 为出厂区，块 4 为钱包，块 5 为附属信息。"""
+class LfNode:
+    """模拟 4 号低频节点。请求固定 FF FF 0A，应答为 5 字节卡号或单字节 FF。"""
 
-    def __init__(self, uid, balance=0, permission=1, card_type=1, staff="00000000"):
-        self.uid = bytes(uid)
-        self.blocks = {}
-        self.blocks[0] = bytes(uid) + bytes(12)
-        for b in range(1, 64):
-            if b % 4 == 3:
-                self.blocks[b] = bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0x80, 0x69,
-                                        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
-            else:
-                self.blocks[b] = bytes(16)
-        self.blocks[4] = rp.build_value_block(balance, 4)
-        self.blocks[5] = self._profile(permission, card_type, staff)
+    def __init__(self, uid=None, mode="tag"):
+        self.uid = bytes(uid) if uid is not None else None
+        self.mode = mode              # tag / absent / empty / uncertain / drop
+        self.split_next = False       # 下一次应答拆成两段发送
+        self.requests = 0
 
-    @staticmethod
-    def _profile(permission, card_type, staff):
-        raw = staff.encode("ascii")[:8].ljust(8, b"0")
-        return bytes([permission, card_type]) + raw + bytes([0x01, 0x00, 0x00, 0x00, 0x00, 0x00])
+    def set_uid(self, uid):
+        self.uid = bytes(uid) if uid is not None else None
 
-    def balance(self):
-        return rp.from_u32(self.blocks[4])
+    def set_mode(self, mode):
+        self.mode = mode
 
-    def profile(self):
-        b = self.blocks[5]
-        return {
-            "permission": b[0],
-            "card_type": b[1],
-            "staff": b[2:10].decode("ascii", "replace").rstrip("0") or "0",
-            "version": b[10],
-        }
+    def handle(self, frame):
+        if bytes(frame) != b"\xFF\xFF\x0A":
+            return b""
+        self.requests += 1
+        if self.mode == "drop":
+            return b""
+        if self.mode == "empty":
+            return b""
+        if self.mode == "uncertain":
+            return (self.uid or bytes([0x11, 0x22, 0x33, 0x44, 0x55]))[:3]
+        if self.mode == "absent" or self.uid is None:
+            return b"\xFF"
+        return self.uid
 
 
 class HfNode:
-    """模拟 3 号高频节点。命令分派与应答组帧都照固件走。"""
+    """
+    模拟高频节点，按天线通道保存标签 UID。
 
-    def __init__(self, cards=None, uid_map=None):
-        self.cards = cards or []
-        self.present = None
-        self.snr = None
-        self.selected = False
-        self.uid_map = uid_map or {}
+    多路选路按实训 5 固件把请求帧原样回显（AA BB 06 00 00 00 FF 11 通道 校验），
+    没有状态字节。放入、移走和单轮漏读通过 antennas 与 miss_next 控制。
+    """
 
-    def insert(self, card):
-        self.cards.append(card)
-        if card.uid not in self.uid_map:
-            self.uid_map[card.uid] = card
+    def __init__(self):
+        self.antennas = {}
+        self.current_ant = 1
+        self.miss_next = {}
+        self.drop = False
+        self.request_fault = None    # 强制寻卡返回的状态码，用于模拟射频异常
 
-    def place(self, uid):
-        self.present = self.uid_map.get(uid)
-        self.selected = False
-        return self.present is not None
+    def place_on(self, channel, uid):
+        self.antennas[int(channel)] = bytes(uid)
 
-    def remove(self):
-        self.present = None
-        self.snr = None
-        self.selected = False
+    def remove_from(self, channel):
+        self.antennas.pop(int(channel), None)
+
+    def move_tag(self, uid, channel):
+        uid = bytes(uid)
+        for key in list(self.antennas):
+            if self.antennas[key] == uid:
+                del self.antennas[key]
+        self.place_on(channel, uid)
+
+    def miss_once(self, channel):
+        """让指定通道下一次寻卡返回无卡，用于模拟单轮漏读。"""
+        channel = int(channel)
+        self.miss_next[channel] = self.miss_next.get(channel, 0) + 1
 
     def _ok(self, command, data=b""):
         body = bytes([0x00, 0x00, command & 0xFF, (command >> 8) & 0xFF, 0x00]) + bytes(data)
@@ -108,132 +89,36 @@ class HfNode:
 
     def handle(self, frame):
         """接收一帧下发，返回一帧应答。帧格式按 rfid_proto 校验。"""
+        if self.drop:
+            return b""
         command = frame[6] | (frame[7] << 8)
         payload = rp._unescape(frame, 8, len(frame) - 1)
 
+        if command == rp.CMD_ANT_SELECT:
+            channel = payload[0] if payload else 0
+            if 1 <= channel <= 8:
+                self.current_ant = channel
+            # 实训 5 固件的 antsel() 把请求帧原样回显，没有状态字节
+            return bytes(frame[:10])
+
+        uid = self.antennas.get(self.current_ant)
+
         if command == rp.CMD_REQUEST:
-            if self.present is None:
+            if self.request_fault is not None:
+                return self._err(command, int(self.request_fault))
+            if self.antennas and self.miss_next.get(self.current_ant, 0) > 0:
+                self.miss_next[self.current_ant] -= 1
+                return self._err(command, FAULT_NO_CARD)
+            if uid is None:
                 return self._err(command, FAULT_NO_CARD)
             return self._ok(command, bytes([0x04, 0x00]))
 
         if command == rp.CMD_ANTICOLL:
-            if self.present is None:
+            if uid is None:
                 return self._err(command, FAULT_NO_CARD)
-            self.snr = self.present.uid
-            return self._ok(command, self.snr)
-
-        if command == rp.CMD_SELECT:
-            if self.present is None or self.snr is None:
-                return self._err(command, FAULT_NO_CARD)
-            if bytes(payload[:4]) != self.snr:
-                return self._err(command, 10)
-            self.selected = True
-            return self._ok(command, bytes([0x08]))
-
-        if command == rp.CMD_AUTH:
-            if self.present is None or not self.selected:
-                return self._err(command, 22)
-            return self._ok(command)
-
-        if command in (rp.CMD_PAY, rp.CMD_TOP, rp.CMD_READ, rp.CMD_INIT, rp.CMD_PROFILE):
-            return self._wallet(command, payload)
-
-        if command == rp.CMD_READ_BLOCK:
-            return self._read_block(command, payload)
-
-        if command in (rp.CMD_INITVAL, rp.CMD_DECREMENT, rp.CMD_INCREMENT, rp.CMD_READVAL):
-            return self._raw_value(command, payload)
+            return self._ok(command, uid)
 
         return self._err(command, 11)
-
-    def _wallet(self, command, payload):
-        if self.present is None:
-            return self._err(command, FAULT_NO_CARD)
-
-        card = self.present
-        block_no = payload[0]
-        if block_no < 1 or block_no > 63:
-            return self._err(command, 11)
-
-        if command == rp.CMD_READ:
-            block = card.blocks[block_no]
-            if not rp.value_block_ok(block, block_no):
-                return self._err(command, 26)
-            return self._ok(command, block + rp.u32(rp.from_u32(block)))
-
-        if command == rp.CMD_INIT:
-            amount = rp.from_u32(payload, 1)
-            if amount > 0x7FFFFFFF:
-                return self._err(command, 11)
-            card.blocks[block_no] = rp.build_value_block(amount, block_no)
-            if not rp.value_block_ok(card.blocks[block_no], block_no):
-                return self._err(command, 27)
-            return self._ok(command)
-
-        if command == rp.CMD_PROFILE:
-            perm = payload[1]
-            ctype = payload[2]
-            staff = bytes(payload[3:11])
-            card.blocks[block_no] = bytes([perm, ctype]) + staff + bytes([0x01, 0, 0, 0, 0, 0])
-            back = card.blocks[block_no]
-            if back[0] != perm or back[1] != ctype:
-                return self._err(command, 27)
-            return self._ok(command)
-
-        amount = rp.from_u32(payload, 1)
-        block = card.blocks[block_no]
-        if not rp.value_block_ok(block, block_no):
-            return self._err(command, 26)
-
-        old = rp.from_u32(block)
-        if command == rp.CMD_PAY:
-            if old < amount:
-                return self._err(command, 25)
-            new = old - amount
-        else:
-            if old > 0xFFFFFFFF - amount:
-                return self._err(command, 28)
-            new = old + amount
-
-        card.blocks[block_no] = rp.build_value_block(new, block_no)
-        back = rp.from_u32(card.blocks[block_no])
-        if back != new or not rp.value_block_ok(card.blocks[block_no], block_no):
-            card.blocks[block_no] = rp.build_value_block(old, block_no)
-            return self._err(command, 27)
-        return self._ok(command, rp.u32(new))
-
-    def _read_block(self, command, payload):
-        if self.present is None:
-            return self._err(command, FAULT_NO_CARD)
-        block_no = payload[0]
-        if block_no > 63:
-            return self._err(command, 11)
-        return self._ok(command, self.present.blocks[block_no])
-
-    def _raw_value(self, command, payload):
-        """0x020A 至 0x020D 的原语行为，保留以复现原固件的缺陷。"""
-        if self.present is None:
-            return self._err(command, FAULT_NO_CARD)
-        card = self.present
-        block_no = payload[0]
-        block = card.blocks[block_no]
-
-        if command == rp.CMD_READVAL:
-            return self._ok(command, rp.u32(rp.from_u32(block)))
-
-        if command == rp.CMD_INITVAL:
-            value = rp.from_u32(payload, 1)
-            card.blocks[block_no] = rp.build_value_block(value, block_no)
-            return self._ok(command)
-
-        amount = rp.from_u32(payload, 1)
-        old = rp.from_u32(block)
-        if command == rp.CMD_DECREMENT:
-            new = (old - amount) & 0xFFFFFFFF
-        else:
-            new = (old + amount) & 0xFFFFFFFF
-        card.blocks[block_no] = rp.build_value_block(new, block_no)
-        return self._ok(command)
 
 
 class LockNode:
@@ -248,6 +133,10 @@ class LockNode:
         }
         self.last_open_ms = 0
         self.open_events = []
+        self.drop_ack_once_on_open = False
+        self.reply_register_override = None   # 用有效 CRC 回一个错误寄存器
+        self.reply_count_override = None
+        self.echo_write_reply = False         # True 时整帧回显写请求
 
     def handle(self, frame):
         if len(frame) >= 2 and frame[0] == 0xFF and frame[1] == 0x30:
@@ -274,14 +163,26 @@ class LockNode:
             start = (frame[2] << 8) | frame[3]
             nbytes = frame[6]
             data = frame[7:7 + nbytes]
+            drop_ack = False
             for i in range(0, len(data), 2):
                 reg = start + i // 2
                 self.eeprom[reg] = data[i] | (data[i + 1] << 8)
                 if reg == 0x0078 and data[i + 1] == 0x01:
                     self.open_lock()
+                    if self.drop_ack_once_on_open:
+                        self.drop_ack_once_on_open = False
+                        drop_ack = True
+            if drop_ack:
+                return b""
+            if self.echo_write_reply:
+                return bytes(frame)
+            reply_start = (self.reply_register_override
+                           if self.reply_register_override is not None else start)
+            reply_count = (self.reply_count_override
+                           if self.reply_count_override is not None else nbytes // 2)
             return lp._with_crc(bytes([self.slave, 0x10,
-                                       (start >> 8) & 0xFF, start & 0xFF,
-                                       ((nbytes // 2) >> 8) & 0xFF, (nbytes // 2) & 0xFF]))
+                                       (reply_start >> 8) & 0xFF, reply_start & 0xFF,
+                                       (reply_count >> 8) & 0xFF, reply_count & 0xFF]))
 
         return b""
 

@@ -5,7 +5,7 @@
 为什么放在上位机
   板上两块单片机都没有文件系统与网络栈，SST89E554RC 只有 32 KB 程序区，
   STC12C5A16S2 的 EEPROM 512 字节一扇区，装不下目录与流水。
-  卡上只存余额与身份，其余全部落在 PC 的 sqlite 里。
+  低频卡提供身份编号，余额、耗材标签和领用会话存于上位机 SQLite。
 
 表结构
   cards        卡台账，以 UID 为键，记录持卡人、权限、是否启用
@@ -28,7 +28,8 @@ import sqlite3
 import time
 import uuid
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+MAX_LOCAL_BALANCE = 0x7FFFFFFF
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cards (
@@ -149,6 +150,54 @@ class Ledger:
             self.db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_operation "
                 "ON ledger(operation_id) WHERE operation_id IS NOT NULL")
+
+            card_columns = [row[1] for row in self.db.execute("PRAGMA table_info(cards)")]
+            if "kind" not in card_columns:
+                self.db.execute(
+                    "ALTER TABLE cards ADD COLUMN kind TEXT NOT NULL DEFAULT 'hf'")
+            if "balance" not in card_columns:
+                self.db.execute(
+                    "ALTER TABLE cards ADD COLUMN balance INTEGER NOT NULL DEFAULT 0")
+
+            if "tag_uid" not in columns:
+                self.db.execute("ALTER TABLE ledger ADD COLUMN tag_uid TEXT")
+            if "goods_id" not in columns:
+                self.db.execute("ALTER TABLE ledger ADD COLUMN goods_id INTEGER")
+            if "price" not in columns:
+                self.db.execute("ALTER TABLE ledger ADD COLUMN price INTEGER")
+            if "session_id" not in columns:
+                self.db.execute("ALTER TABLE ledger ADD COLUMN session_id TEXT")
+            self.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_session "
+                "ON ledger(session_id) WHERE session_id IS NOT NULL")
+
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS tag_items ("
+                "uid TEXT PRIMARY KEY, goods_id INTEGER NOT NULL, "
+                "slot INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'in_stock', "
+                "last_seen TEXT NOT NULL DEFAULT '', bound_at TEXT NOT NULL DEFAULT '', "
+                "bound_by TEXT NOT NULL DEFAULT '')")
+            self.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_tag_slot_instock "
+                "ON tag_items(slot) WHERE status='in_stock'")
+
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS borrow_sessions ("
+                "session_id TEXT PRIMARY KEY, cabinet TEXT NOT NULL DEFAULT 'main', "
+                "card_uid TEXT NOT NULL, tag_uid TEXT NOT NULL, goods_id INTEGER NOT NULL, "
+                "slot INTEGER NOT NULL, price INTEGER NOT NULL, hold_cents INTEGER NOT NULL, "
+                "snapshot_before TEXT NOT NULL DEFAULT '{}', snapshot_after TEXT, "
+                "status TEXT NOT NULL, open_state TEXT NOT NULL DEFAULT 'none', "
+                "note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, "
+                "updated_at TEXT NOT NULL)")
+            self.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_open "
+                "ON borrow_sessions(cabinet) "
+                "WHERE status IN ('opening','awaiting_close','review')")
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_card "
+                "ON borrow_sessions(card_uid)")
+
             self.db.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
             self.db.commit()
         except Exception as exc:
@@ -175,15 +224,6 @@ class Ledger:
             self.db.commit()
 
     # ------------------------------------------------------------ 卡片
-    def insert_card(self, uid, staff, name, permission=1, enabled=1):
-        """仅新增登记。UID 已存在时抛出 sqlite3.IntegrityError。"""
-        with self.db:
-            self.db.execute(
-                "INSERT INTO cards(uid, staff, name, permission, enabled, updated) "
-                "VALUES(?,?,?,?,?,?)",
-                (uid, staff, name, permission, enabled, _now()),
-            )
-
     def get_card(self, uid):
         row = self.db.execute("SELECT * FROM cards WHERE uid=?", (uid,)).fetchone()
         return dict(row) if row else None
@@ -203,6 +243,19 @@ class Ledger:
             )
         return {"before": card["enabled"], "after": 1 if enabled else 0}
 
+    def has_unfinished_session(self, cabinet=None, card_uid=None):
+        """柜体或账户是否存在未结束的领用会话。"""
+        sql = ("SELECT 1 FROM borrow_sessions WHERE "
+               "status IN ('opening','awaiting_close','review')")
+        params = []
+        if cabinet is not None:
+            sql += " AND cabinet=?"
+            params.append(cabinet)
+        if card_uid is not None:
+            sql += " AND card_uid=?"
+            params.append(card_uid)
+        return self.db.execute(sql + " LIMIT 1", params).fetchone() is not None
+
     def delete_card(self, uid, actor, source):
         operation_id = uuid.uuid4().hex
         with self.db:
@@ -210,12 +263,425 @@ class Ledger:
             card = self.get_card(uid)
             if card is None:
                 raise ValueError("卡 %s 未登记" % uid)
-            if self.has_open_write(uid):
-                raise ValueError("卡 %s 有待核对的写入，请先完成核对" % uid)
+            if self.has_unfinished_session(card_uid=uid):
+                raise ValueError("卡 %s 有未结束的领用会话，不能删除" % uid)
+            if card["kind"] == "lf" and int(card["balance"]) != 0:
+                raise ValueError(
+                    "低频卡 %s 账面余额为 %s，只能停用，不能删除；"
+                    "余额为 0 且无未结束会话时才可注销"
+                    % (uid, money(card["balance"])))
             self.db.execute("DELETE FROM cards WHERE uid=?", (uid,))
-            self._insert_audit(operation_id, actor, source, "delete_card", target_uid=uid,
-                               detail="删除卡登记，姓名 %s，工号 %s" % (card["name"], card["staff"]))
+            self._insert_audit(
+                operation_id, actor, source, "delete_card", target_uid=uid,
+                balance_before=int(card["balance"]),
+                detail="删除卡登记，卡种 %s，姓名 %s，工号 %s，注销时余额 %s"
+                       % (card["kind"], card["name"], card["staff"],
+                          money(card["balance"])))
         return operation_id
+
+    # ------------------------------------------------------------ 低频卡与本地余额
+    def insert_lf_card(self, uid, staff, name, balance, detail="低频卡发卡"):
+        """仅新增低频领用卡，余额直接保存在本地库，返回流水主键。"""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(
+                "INSERT INTO cards(uid, staff, name, permission, enabled, updated, "
+                "kind, balance) VALUES(?,?,?,?,?,?,?,?)",
+                (uid, staff, name, 1, 1, _now(), "lf", int(balance)),
+            )
+            cursor = self.db.execute(
+                "INSERT INTO ledger(ts, uid, kind, amount, balance, result, note) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (_now(), uid, "issue", int(balance), int(balance), 0, detail),
+            )
+            ledger_id = cursor.lastrowid
+        return ledger_id
+
+    def topup_lf(self, uid, amount, detail="低频卡充值"):
+        """低频卡充值，返回 (充值前余额, 充值后余额, 流水主键)。"""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            card = self.get_card(uid)
+            if card is None:
+                raise ValueError("卡 %s 未登记" % uid)
+            if card["kind"] != "lf":
+                raise ValueError("卡 %s 不是低频领用卡" % uid)
+            if not card["enabled"]:
+                raise ValueError("卡 %s 已停用" % uid)
+            before = int(card["balance"])
+            after = before + int(amount)
+            if after > MAX_LOCAL_BALANCE:
+                raise ValueError("充值后余额超出上限")
+            self.db.execute(
+                "UPDATE cards SET balance=?, updated=? WHERE uid=?",
+                (after, _now(), uid),
+            )
+            cursor = self.db.execute(
+                "INSERT INTO ledger(ts, uid, kind, amount, balance, result, note) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (_now(), uid, "topup", int(amount), after, 0, detail),
+            )
+            ledger_id = cursor.lastrowid
+        return before, after, ledger_id
+
+    def available_balance(self, uid):
+        """账面余额减去未结束会话占用的金额。卡未登记时返回 None。"""
+        card = self.get_card(uid)
+        if card is None:
+            return None
+        held = self.db.execute(
+            "SELECT COALESCE(SUM(hold_cents), 0) FROM borrow_sessions "
+            "WHERE card_uid=? AND status IN ('opening','awaiting_close','review')",
+            (uid,)).fetchone()[0]
+        return int(card["balance"]) - int(held)
+
+    # ------------------------------------------------------------ 柜内标签
+    def insert_tag_item(self, uid, goods_id, slot, actor=""):
+        """登记一包贴标耗材为在柜。UID 或柜格冲突时抛出 sqlite3.IntegrityError。"""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(
+                "INSERT INTO tag_items(uid, goods_id, slot, status, last_seen, "
+                "bound_at, bound_by) VALUES(?,?,?,?,?,?,?)",
+                (uid, int(goods_id), int(slot), "in_stock", _now(), _now(), actor),
+            )
+
+    def get_tag_item(self, uid):
+        row = self.db.execute("SELECT * FROM tag_items WHERE uid=?", (uid,)).fetchone()
+        return dict(row) if row else None
+
+    def return_tag_item(self, uid, slot, actor, source, reason, snapshot):
+        """恢复一个已领用包装的库存，并在同一事务记录盘点与审计。"""
+        operation_id = uuid.uuid4().hex
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.has_unfinished_session(cabinet="main"):
+                raise ValueError("柜子有未结束的领用会话，不能退回入库")
+            item = self.get_tag_item(uid)
+            if item is None or item["status"] != "borrowed":
+                raise ValueError("只有已领用的包装可以退回入库")
+            occupied = self.db.execute(
+                "SELECT uid FROM tag_items WHERE slot=? AND status='in_stock'", (slot,)
+            ).fetchone()
+            if occupied is not None:
+                raise ValueError(f"柜格 {slot} 已绑定在柜标签 {occupied[0]}")
+            self.db.execute(
+                "UPDATE tag_items SET status='in_stock', slot=?, last_seen=? WHERE uid=?",
+                (slot, _now(), uid))
+            self._set_meta("inventory_snapshot", snapshot)
+            self._insert_audit(
+                operation_id, actor, source, "return_tag", target_uid=uid,
+                target_device=f"slot {slot}",
+                detail=f"已领用 → 在柜，柜格 {item['slot']} → {slot}，退回原因 {reason}")
+        return operation_id
+
+    def list_tag_items(self, status=None):
+        sql = "SELECT * FROM tag_items"
+        params = ()
+        if status is not None:
+            sql += " WHERE status=?"
+            params = (status,)
+        sql += " ORDER BY slot, uid"
+        return [dict(r) for r in self.db.execute(sql, params)]
+
+    # ------------------------------------------------------------ 领用会话
+    def create_borrow_session(self, card_uid, tag_uid, goods_id, slot, price,
+                              snapshot_before, cabinet="main"):
+        """
+        创建一笔待开柜会话并在同一事务内检查卡状态、柜体占用和可用余额。
+
+        同一柜体只允许一笔未结束会话；可用余额为账面余额减去已占用金额。
+        """
+        session_id = uuid.uuid4().hex
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            card = self.get_card(card_uid)
+            if card is None:
+                raise ValueError("卡 %s 未登记" % card_uid)
+            if card["kind"] != "lf":
+                raise ValueError("卡 %s 不是低频领用卡" % card_uid)
+            if not card["enabled"]:
+                raise ValueError("卡 %s 已停用" % card_uid)
+            busy = self.db.execute(
+                "SELECT session_id FROM borrow_sessions WHERE cabinet=? "
+                "AND status IN ('opening','awaiting_close','review') LIMIT 1",
+                (cabinet,)).fetchone()
+            if busy is not None:
+                raise ValueError("柜子已有未结束的领用会话 %s" % busy[0])
+            held = self.db.execute(
+                "SELECT COALESCE(SUM(hold_cents), 0) FROM borrow_sessions "
+                "WHERE card_uid=? AND status IN ('opening','awaiting_close','review')",
+                (card_uid,)).fetchone()[0]
+            if int(card["balance"]) - int(held) < int(price):
+                raise ValueError("余额不足，可用 %d 分，需 %d 分"
+                                 % (int(card["balance"]) - int(held), int(price)))
+            now = _now()
+            self.db.execute(
+                "INSERT INTO borrow_sessions(session_id, cabinet, card_uid, tag_uid, "
+                "goods_id, slot, price, hold_cents, snapshot_before, status, "
+                "open_state, note, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (session_id, cabinet, card_uid, tag_uid, int(goods_id), int(slot),
+                 int(price), int(price), snapshot_before, "opening", "none", "",
+                 now, now),
+            )
+        return self.get_session(session_id)
+
+    def get_session(self, session_id):
+        row = self.db.execute(
+            "SELECT * FROM borrow_sessions WHERE session_id=?", (session_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_sessions(self, statuses=None, limit=200):
+        sql = "SELECT * FROM borrow_sessions"
+        params = []
+        if statuses:
+            sql += " WHERE status IN (%s)" % ",".join("?" * len(statuses))
+            params.extend(statuses)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        return [dict(r) for r in self.db.execute(sql, params)]
+
+    def unfinished_sessions(self):
+        return self.list_sessions(("opening", "awaiting_close", "review"), limit=50)
+
+    def set_session_open_state(self, session_id, open_state, note=None):
+        with self.db:
+            if note is None:
+                self.db.execute(
+                    "UPDATE borrow_sessions SET open_state=?, updated_at=? "
+                    "WHERE session_id=?", (open_state, _now(), session_id))
+            else:
+                self.db.execute(
+                    "UPDATE borrow_sessions SET open_state=?, note=?, updated_at=? "
+                    "WHERE session_id=?", (open_state, note, _now(), session_id))
+
+    def prepare_session(self, session_id):
+        """
+        条件更新为已准备发送。只有仍处于 opening/none 的会话才能成功。
+
+        返回 True 表示持久化成功，调用方可以发送开锁；False 表示会话已被
+        其他进程取消、恢复或推进，禁止发送开锁。
+        """
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE borrow_sessions SET open_state='prepared', updated_at=? "
+                "WHERE session_id=? AND status='opening' AND open_state='none'",
+                (_now(), session_id))
+        return cursor.rowcount == 1
+
+    def mark_session_awaiting(self, session_id, open_state="ack", note=""):
+        """开锁应答确认后推进到待关柜。返回 False 表示会话状态已被改变。"""
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE borrow_sessions SET status='awaiting_close', open_state=?, "
+                "note=?, updated_at=? WHERE session_id=? AND status='opening' "
+                "AND open_state='prepared'",
+                (open_state, note, _now(), session_id))
+        return cursor.rowcount == 1
+
+    def mark_session_review(self, session_id, note, snapshot_after=None,
+                            open_state=None):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            session = self.get_session(session_id)
+            if session is None:
+                raise ValueError("会话 %s 不存在" % session_id)
+            if session["status"] in ("settled", "cancelled"):
+                return session
+            sets = ["status='review'", "note=?", "updated_at=?"]
+            params = [note, _now()]
+            if snapshot_after is not None:
+                sets.append("snapshot_after=?")
+                params.append(snapshot_after)
+            if open_state is not None:
+                sets.append("open_state=?")
+                params.append(open_state)
+            params.append(session_id)
+            self.db.execute(
+                "UPDATE borrow_sessions SET %s WHERE session_id=?" % ", ".join(sets),
+                params)
+        return self.get_session(session_id)
+
+    def cancel_session(self, session_id, note, snapshot_after=None):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            session = self.get_session(session_id)
+            if session is None:
+                raise ValueError("会话 %s 不存在" % session_id)
+            if session["status"] in ("settled", "cancelled"):
+                return session
+            if snapshot_after is None:
+                self.db.execute(
+                    "UPDATE borrow_sessions SET status='cancelled', note=?, updated_at=? "
+                    "WHERE session_id=?", (note, _now(), session_id))
+            else:
+                self.db.execute(
+                    "UPDATE borrow_sessions SET status='cancelled', note=?, "
+                    "snapshot_after=?, updated_at=? WHERE session_id=?",
+                    (note, snapshot_after, _now(), session_id))
+        return self.get_session(session_id)
+
+    def settle_session(self, session_id, snapshot_after, note="", price=None):
+        """
+        结算一笔会话：扣本地余额、标记标签已领用、写带会话编号的流水并关闭会话。
+
+        同一会话重复调用返回既有结果；流水表上的会话唯一索引兜底防重复记账。
+        """
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            session = self.get_session(session_id)
+            if session is None:
+                raise ValueError("会话 %s 不存在" % session_id)
+            if session["status"] == "settled":
+                return session
+            if session["status"] == "cancelled":
+                raise ValueError("会话 %s 已取消，不能结算" % session_id)
+            if session["status"] not in ("opening", "awaiting_close", "review"):
+                raise ValueError("会话 %s 状态为 %s，不能结算"
+                                 % (session_id, session["status"]))
+            card = self.get_card(session["card_uid"])
+            if card is None:
+                raise ValueError("会话的目标卡已删除")
+            amount = int(session["price"] if price is None else price)
+            balance = int(card["balance"]) - amount
+            if balance < 0:
+                raise ValueError("账面余额不足，无法结算")
+            item = self.get_tag_item(session["tag_uid"])
+            if item is None or item["status"] != "in_stock":
+                raise ValueError("目标标签不在柜，不能按原会话结算")
+            self.db.execute(
+                "UPDATE cards SET balance=?, updated=? WHERE uid=?",
+                (balance, _now(), session["card_uid"]))
+            existing = self.db.execute(
+                "SELECT id FROM ledger WHERE session_id=?", (session_id,)).fetchone()
+            if existing is None:
+                self.db.execute(
+                    "INSERT INTO ledger(ts, uid, kind, amount, balance, result, note, "
+                    "tag_uid, goods_id, price, session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (_now(), session["card_uid"], "borrow", amount, balance, 0, note,
+                     session["tag_uid"], session["goods_id"], amount, session_id))
+            self.db.execute(
+                "UPDATE tag_items SET status='borrowed', last_seen=? WHERE uid=?",
+                (_now(), session["tag_uid"]))
+            self.db.execute(
+                "UPDATE borrow_sessions SET status='settled', snapshot_after=?, "
+                "note=?, updated_at=? WHERE session_id=?",
+                (snapshot_after, note, _now(), session_id))
+        return self.get_session(session_id)
+
+    def reconcile_session(self, session_id, actor, source, note, settle_target,
+                          adjustments):
+        """
+        管理员核对结案：目标包装扣费、库存调整、会话状态和审计在同一事务提交。
+
+        adjustments 为 [{"uid": 标签, "status": "missing"/"borrowed"/"in_stock"/"hold",
+        "slot": 柜格}]。只对原会话确认交付的目标包装扣费，其他标签只改库存状态。
+        返回 (会话, 审计操作编号)；已结束会话返回 (会话, None)。
+        """
+        operation_id = uuid.uuid4().hex
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            session = self.get_session(session_id)
+            if session is None:
+                raise ValueError("会话 %s 不存在" % session_id)
+            if session["status"] in ("settled", "cancelled"):
+                return session, None
+            if session["status"] not in ("opening", "awaiting_close", "review"):
+                raise ValueError("会话 %s 状态为 %s，不能核对"
+                                 % (session_id, session["status"]))
+
+            card = self.get_card(session["card_uid"])
+            if card is None:
+                raise ValueError("会话的目标卡已删除")
+            before = int(card["balance"])
+            amount = 0
+            ledger_id = None
+            status = "cancelled"
+            if settle_target:
+                item = self.get_tag_item(session["tag_uid"])
+                if item is None or item["status"] != "in_stock":
+                    raise ValueError("目标标签不在柜，不能按原会话结算")
+                amount = int(session["price"])
+                after = before - amount
+                if after < 0:
+                    raise ValueError("账面余额不足，无法结算")
+                self.db.execute(
+                    "UPDATE cards SET balance=?, updated=? WHERE uid=?",
+                    (after, _now(), session["card_uid"]))
+                existing = self.db.execute(
+                    "SELECT id FROM ledger WHERE session_id=?", (session_id,)).fetchone()
+                if existing is None:
+                    cursor = self.db.execute(
+                        "INSERT INTO ledger(ts, uid, kind, amount, balance, result, note, "
+                        "tag_uid, goods_id, price, session_id) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (_now(), session["card_uid"], "borrow", amount, after, 0,
+                         note, session["tag_uid"], session["goods_id"], amount,
+                         session_id))
+                    ledger_id = cursor.lastrowid
+                else:
+                    ledger_id = existing[0]
+                status = "settled"
+            else:
+                after = before
+
+            applied = []
+            for adj in adjustments:
+                uid = str(adj.get("uid", "")).upper()
+                state = adj.get("status", "")
+                slot = adj.get("slot")
+                item = self.get_tag_item(uid)
+                if item is None:
+                    raise ValueError("标签 %s 不在台账，不能登记库存调整" % uid)
+                if uid == session["tag_uid"] and settle_target:
+                    state = "borrowed"
+                if state == "in_stock":
+                    if slot is None:
+                        raise ValueError("标签 %s 归位时必须给出柜格" % uid)
+                    self.db.execute(
+                        "UPDATE tag_items SET status='in_stock', slot=?, last_seen=? "
+                        "WHERE uid=?", (int(slot), _now(), uid))
+                    applied.append("%s→柜格%s" % (uid, slot))
+                elif state in ("missing", "borrowed", "hold"):
+                    self.db.execute(
+                        "UPDATE tag_items SET status=?, last_seen=? WHERE uid=?",
+                        (state, _now(), uid))
+                    applied.append("%s→%s" % (uid, state))
+                else:
+                    raise ValueError("标签 %s 的调整状态不合法：%s" % (uid, state))
+
+            if settle_target:
+                self.db.execute(
+                    "UPDATE tag_items SET status='borrowed', last_seen=? WHERE uid=?",
+                    (_now(), session["tag_uid"]))
+            self.db.execute(
+                "UPDATE borrow_sessions SET status=?, note=?, updated_at=? "
+                "WHERE session_id=?", (status, note, _now(), session_id))
+            detail = "会话 %s 核对为 %s：%s" % (session_id, status, note)
+            if applied:
+                detail += "；库存调整 " + "，".join(applied)
+            self._insert_audit(
+                operation_id, actor, source, "review_session",
+                target_uid=session["tag_uid"],
+                target_device="slot %d" % session["slot"],
+                amount_cents=amount, balance_before=before, balance_after=after,
+                status="success", detail=detail, ledger_id=ledger_id)
+        return self.get_session(session_id), operation_id
+
+    # ------------------------------------------------------------ 通用键值
+    def get_meta(self, key, default=None):
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_meta(self, key, value):
+        with self.db:
+            self._set_meta(key, value)
+
+    def _set_meta(self, key, value):
+        self.db.execute(
+            "INSERT INTO meta(key, value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
     # ------------------------------------------------------------ 商品与流水
     def list_goods(self, only_enabled=True):
@@ -228,16 +694,6 @@ class Ledger:
     def get_goods(self, goods_id):
         row = self.db.execute("SELECT * FROM goods WHERE id=?", (goods_id,)).fetchone()
         return dict(row) if row else None
-
-    def add_ledger(self, uid, kind, amount, balance, result, note="", operation_id=None):
-        ts = _now()
-        self.db.execute(
-            "INSERT INTO ledger(ts, uid, kind, amount, balance, result, note, operation_id) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (ts, uid, kind, amount, balance, result, note, operation_id),
-        )
-        self.db.commit()
-        return ts
 
     def list_ledger(self, limit=200):
         where = "" if self.migration_error else "WHERE deleted_at IS NULL "
@@ -263,7 +719,8 @@ class Ledger:
 
     def export_csv(self, path):
         rows = self.list_ledger(limit=100000)
-        head = ["时间", "卡号", "类型", "金额（分）", "余额（分）", "结果码", "备注"]
+        head = ["时间", "卡号", "类型", "金额（分）", "余额（分）", "结果码", "备注",
+                "标签 UID", "耗材 ID", "价格快照（分）", "会话编号"]
         directory = os.path.dirname(os.path.abspath(path)) or "."
         temp = os.path.join(directory, ".export-%s.tmp" % uuid.uuid4().hex)
         try:
@@ -274,6 +731,9 @@ class Ledger:
                     writer.writerow([
                         row["ts"], row["uid"], row["kind"], row["amount"],
                         row["balance"], row["result"], row["note"],
+                        row["tag_uid"] or "", row["goods_id"] or "",
+                        row["price"] if row["price"] is not None else "",
+                        row["session_id"] or "",
                     ])
             os.replace(temp, path)
         finally:
@@ -358,69 +818,8 @@ class Ledger:
 
     def pending_audits(self):
         return [dict(r) for r in self.db.execute(
-            "SELECT * FROM admin_audit WHERE status IN ('pending','unknown') "
+            "SELECT * FROM admin_audit WHERE action='manual_open' AND status IN ('pending','unknown') "
             "ORDER BY started_at")]
-
-    def has_open_audit(self, uid, action):
-        row = self.db.execute(
-            "SELECT 1 FROM admin_audit WHERE target_uid=? AND action=? "
-            "AND status IN ('pending','unknown') LIMIT 1", (uid, action)).fetchone()
-        return row is not None
-
-    def has_open_write(self, uid):
-        row = self.db.execute(
-            "SELECT 1 FROM admin_audit WHERE target_uid=? "
-            "AND action IN ('topup','issue') "
-            "AND status IN ('pending','unknown') LIMIT 1", (uid,)).fetchone()
-        return row is not None
-
-    # ------------------------------------------------------------ 事务内提交
-    def _ensure_ledger(self, operation_id, uid, kind, amount, balance, note):
-        row = self.db.execute(
-            "SELECT id FROM ledger WHERE operation_id=?", (operation_id,)).fetchone()
-        if row is not None:
-            return row[0]
-        cursor = self.db.execute(
-            "INSERT INTO ledger(ts, uid, kind, amount, balance, result, note, operation_id) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (_now(), uid, kind, amount, balance, 0, note, operation_id),
-        )
-        return cursor.lastrowid
-
-    def _finish_audit_row(self, operation_id, status, detail, balance_after, ledger_id):
-        self.db.execute(
-            "UPDATE admin_audit SET status=?, detail=?, balance_after=?, ledger_id=?, "
-            "finished_at=? WHERE operation_id=?",
-            (status, detail, balance_after, ledger_id, _now(), operation_id),
-        )
-
-    def commit_topup(self, operation_id, uid, amount, balance_after, detail="充值",
-                     status="success"):
-        with self.db:
-            ledger_id = self._ensure_ledger(operation_id, uid, "topup", amount,
-                                            balance_after, detail)
-            self._finish_audit_row(operation_id, status, detail, balance_after, ledger_id)
-        return ledger_id
-
-    def commit_issue(self, operation_id, uid, staff, name, amount, balance_after,
-                     detail="发卡", status="success", allow_existing=False):
-        with self.db:
-            if allow_existing:
-                self.db.execute(
-                    "INSERT OR IGNORE INTO cards(uid, staff, name, permission, enabled, updated) "
-                    "VALUES(?,?,?,?,?,?)",
-                    (uid, staff, name, 1, 1, _now()),
-                )
-            else:
-                self.db.execute(
-                    "INSERT INTO cards(uid, staff, name, permission, enabled, updated) "
-                    "VALUES(?,?,?,?,?,?)",
-                    (uid, staff, name, 1, 1, _now()),
-                )
-            ledger_id = self._ensure_ledger(operation_id, uid, "issue", amount,
-                                            balance_after, detail)
-            self._finish_audit_row(operation_id, status, detail, balance_after, ledger_id)
-        return ledger_id
 
     def resolve_audit(self, operation_id, status, detail, balance_after=None):
         self.finish_audit(operation_id, status, detail, balance_after=balance_after,

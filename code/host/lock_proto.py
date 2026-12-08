@@ -121,6 +121,34 @@ def parse_response(frame, expect_slave=None):
     raise ValueError("未知功能码 %02X" % func)
 
 
+def parse_write_response(frame, slave, start, count):
+    """
+    校验一条写寄存器应答是否与原请求匹配。
+
+    兼容标准 Modbus 写应答（8 字节）和实验箱固件的整帧回显（11 字节）。
+    必须同时满足：CRC 正确、从机号一致、功能码 0x10、起始寄存器一致、
+    寄存器数量一致。返回 (从机号, 起始寄存器, 数量)。
+    """
+    frame = bytes(frame)
+    if len(frame) not in (8, 11):
+        raise ValueError("写应答长度应为 8 或 11，实际 %d" % len(frame))
+    c = crc16(frame[:-2])
+    if frame[-2] != (c & 0xFF) or frame[-1] != ((c >> 8) & 0xFF):
+        raise ValueError("写应答 CRC 不符")
+    if frame[0] != slave:
+        raise ValueError("写应答从机号 %02X 与请求 %02X 不符" % (frame[0], slave))
+    if frame[1] != 0x10:
+        raise ValueError("写应答功能码 %02X 不是 0x10" % frame[1])
+    got_start = (frame[2] << 8) | frame[3]
+    got_count = (frame[4] << 8) | frame[5]
+    if got_start != start:
+        raise ValueError("写应答寄存器 %04X 与请求 %04X 不符"
+                         % (got_start, start))
+    if got_count != count:
+        raise ValueError("写应答数量 %d 与请求 %d 不符" % (got_count, count))
+    return frame[0], got_start, got_count
+
+
 def regs_from_bytes(buf):
     """
     把读应答的数据区按两字节一寄存器解析成整数列表，低位在前。
@@ -173,6 +201,38 @@ def selftest():
     write = _with_crc(bytes([0x0C, 0x10, 0x00, 0x80, 0x00, 0x01]))
     slave, func, data = parse_response(write)
     cases.append(("解析写应答 地址", " ".join("%02X" % b for b in data), "00 80 00 01"))
+
+    cases.append(("标准写应答匹配请求",
+                  str(parse_write_response(write, 0x0C, 0x0080, 1)),
+                  "(12, 128, 1)"))
+    echo = build_unlock(0x0C)
+    cases.append(("实验箱整帧回显匹配请求",
+                  str(parse_write_response(echo, 0x0C, 0x0078, 1)),
+                  "(12, 120, 1)"))
+    wrong_reg = _with_crc(bytes([0x0C, 0x10, 0x00, 0x80, 0x00, 0x01]))
+    try:
+        parse_write_response(wrong_reg, 0x0C, 0x0078, 1)
+        cases.append(("寄存器不符应抛错", "未抛", "抛出"))
+    except ValueError:
+        cases.append(("寄存器不符应抛错", "抛出", "抛出"))
+    wrong_count = _with_crc(bytes([0x0C, 0x10, 0x00, 0x78, 0x00, 0x02]))
+    try:
+        parse_write_response(wrong_count, 0x0C, 0x0078, 1)
+        cases.append(("数量不符应抛错", "未抛", "抛出"))
+    except ValueError:
+        cases.append(("数量不符应抛错", "抛出", "抛出"))
+    wrong_slave = _with_crc(bytes([0x0D, 0x10, 0x00, 0x78, 0x00, 0x01]))
+    try:
+        parse_write_response(wrong_slave, 0x0C, 0x0078, 1)
+        cases.append(("从机号不符应抛错", "未抛", "抛出"))
+    except ValueError:
+        cases.append(("从机号不符应抛错", "抛出", "抛出"))
+    wrong_func = _with_crc(bytes([0x0C, 0x03, 0x00, 0x78, 0x00, 0x01]))
+    try:
+        parse_write_response(wrong_func, 0x0C, 0x0078, 1)
+        cases.append(("功能码不符应抛错", "未抛", "抛出"))
+    except ValueError:
+        cases.append(("功能码不符应抛错", "抛出", "抛出"))
 
     err = _with_crc(bytes([0x0C, 0x83, 0x02]))
     try:

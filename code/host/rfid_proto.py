@@ -36,33 +36,17 @@ FAULT_TEXT = {
     12: "参数错误",
     13: "无卡",
     14: "非高频机站",
-    20: "寻卡失败",
+    20: "未探测到标签",
     21: "防冲突失败",
     22: "密钥验证失败",
     23: "读块失败",
     24: "写块失败",
-    25: "余额不足",
-    26: "目标块不是值块",
-    27: "回读校验不符",
-    28: "加值溢出",
+    29: "射频应答异常",
 }
 
-CMD_PAY = 0x0601
-CMD_TOP = 0x0602
-CMD_READ = 0x0603
-CMD_INIT = 0x0604
-CMD_PROFILE = 0x0605
-
+CMD_ANT_SELECT = 0x11FF
 CMD_REQUEST = 0x0201
 CMD_ANTICOLL = 0x0202
-CMD_SELECT = 0x0203
-CMD_AUTH = 0x0207
-CMD_READ_BLOCK = 0x0208
-CMD_WRITE_BLOCK = 0x0209
-CMD_INITVAL = 0x020A
-CMD_READVAL = 0x020B
-CMD_DECREMENT = 0x020C
-CMD_INCREMENT = 0x020D
 
 
 def _escape(payload):
@@ -166,42 +150,52 @@ def parse(frame, checksum="auto"):
     return command, status, data, rule
 
 
+def build_ant_select(channel):
+    """
+    多路高频节点选路，命令码 0x11FF，负载为 1 字节通道号。
+
+    组帧后形如 AA BB 06 00 00 00 FF 11 <通道> <校验>，与实训 5 固件
+    MAIN.C 的 0x11FF 分支和 antsel() 回显格式一致。
+    """
+    channel = int(channel)
+    if not 1 <= channel <= 8:
+        raise ValueError("高频通道号须为 1 至 8，当前为 %d" % channel)
+    return build(CMD_ANT_SELECT, bytes([channel]))
+
+
+def parse_ant_select(frame, channel):
+    """
+    解析实训 5 多路固件的选路应答，返回已选通道号。
+
+    该应答不是通用 AnswerOk 帧，没有状态字节，形如
+        AA BB 06 00 00 00 FF 11 <回显通道> <回显请求校验>
+    其中最后一字节是请求帧的校验值（00^00^FF^11^通道），不是应答校验。
+    因此这里按专用格式核对长度、设备号、命令码、通道和回显字节。
+    """
+    frame = bytes(frame)
+    channel = int(channel)
+    if len(frame) != 10:
+        raise ValueError("选路应答长度应为 10，实际 %d" % len(frame))
+    if frame[0] != HEAD1 or frame[1] != HEAD2:
+        raise ValueError("选路应答帧头不符 %02X %02X" % (frame[0], frame[1]))
+    length = frame[2] | (frame[3] << 8)
+    if length != 6:
+        raise ValueError("选路应答长度字段应为 6，实际 %d" % length)
+    if frame[4:8] != bytes([0x00, 0x00, CMD_ANT_SELECT & 0xFF,
+                            (CMD_ANT_SELECT >> 8) & 0xFF]):
+        raise ValueError("选路应答设备号或命令码不符")
+    if frame[8] != channel:
+        raise ValueError("选路应答通道 %d 与请求 %d 不符" % (frame[8], channel))
+    echo = _xor(bytes([0x00, 0x00, CMD_ANT_SELECT & 0xFF,
+                       (CMD_ANT_SELECT >> 8) & 0xFF, channel]))
+    if frame[9] != echo:
+        raise ValueError("选路应答回显校验 %02X 与请求 %02X 不符"
+                         % (frame[9], echo))
+    return channel
+
+
 def fault_text(code):
     return FAULT_TEXT.get(code, "未知故障码 %d" % code)
-
-
-def u32(value):
-    return bytes([value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF, (value >> 24) & 0xFF])
-
-
-def from_u32(buf, offset=0):
-    return (buf[offset]
-            | (buf[offset + 1] << 8)
-            | (buf[offset + 2] << 16)
-            | (buf[offset + 3] << 24))
-
-
-def value_block_ok(block, block_no):
-    """核对 16 字节是否为合法 Mifare 值块，判据与固件 WalletIsValueBlock 相同。"""
-    if len(block) != 16:
-        return False
-    for i in range(4):
-        if block[i] != ((~block[i + 4]) & 0xFF):
-            return False
-        if block[i] != block[i + 8]:
-            return False
-    if block[12] != block_no:
-        return False
-    if block[13] != ((~block_no) & 0xFF):
-        return False
-    return True
-
-
-def build_value_block(value, block_no):
-    """按金额与块号组装 16 字节值块，与固件 ComWalletInit 的组法一致。"""
-    v = u32(value)
-    inv = bytes([(~b) & 0xFF for b in v])
-    return v + inv + v + bytes([block_no, (~block_no) & 0xFF, block_no, (~block_no) & 0xFF])
 
 
 def _h(s):
@@ -217,10 +211,7 @@ def selftest():
 
     for name, hexstr in [
         ("下发寻卡", "AA BB 06 00 00 00 01 02 52 51"),
-        ("下发读余额", "AA BB 06 00 00 00 0B 02 01 08"),
-        ("下发初始化", "AA BB 0A 00 00 00 0A 02 01 0A 0B 0C 0D 09"),
         ("下发波特率", "AA BB 06 00 00 00 01 01 01 01"),
-        ("下发选卡", "AA BB 09 00 00 00 03 02 4A FA 72 04 C7"),
     ]:
         b = _h(hexstr)
         cmd = b[6] | (b[7] << 8)
@@ -230,7 +221,6 @@ def selftest():
         ("寻卡成功", "AA BB 08 00 00 00 01 02 00 04 00 07", 0x0201, 0, "04 00", "cmd"),
         ("寻卡失败", "AA BB 06 00 00 00 01 02 14 14", 0x0201, 20, "", "fault"),
         ("防冲突", "AA BB 0A 00 00 00 02 02 00 4A FA 72 04 C6", 0x0202, 0, "4A FA 72 04", "cmd"),
-        ("初始化应答", "AA BB 06 00 00 00 0A 02 00 08", 0x020A, 0, "", "cmd"),
     ]:
         cmd, st, data, rule = parse(_h(hexstr))
         cases.append((name + " 命令码", "%04X" % cmd, "%04X" % cmd_want))
@@ -238,17 +228,25 @@ def selftest():
         cases.append((name + " 数据", _fmt(data), data_want))
         cases.append((name + " 校验规则", rule, rule_want))
 
-    cases.append(("u32 小端", _fmt(u32(300)), "2C 01 00 00"))
-    cases.append(("from_u32 回读", str(from_u32(u32(123456))), "123456"))
-
-    blk = build_value_block(500, 4)
-    cases.append(("值块自校验", str(value_block_ok(blk, 4)), "True"))
-    cases.append(("值块块号不符", str(value_block_ok(blk, 5)), "False"))
-    broken = bytearray(blk)
-    broken[0] ^= 0x01
-    cases.append(("值块反码破坏", str(value_block_ok(bytes(broken), 4)), "False"))
-
     cases.append(("含 0xAA 仍可解析", _roundtrip(), "True"))
+
+    for channel in (1, 2, 8):
+        frame = build_ant_select(channel)
+        cases.append(("选路帧通道 %d" % channel,
+                      " ".join("%02X" % b for b in frame),
+                      "AA BB 06 00 00 00 FF 11 %02X %02X"
+                      % (channel, _xor(bytes([0x00, 0x00, 0xFF, 0x11, channel])))))
+        # 实训固件把请求原样回显，取前 10 字节即为应答
+        cases.append(("选路应答解析 %d" % channel,
+                      str(parse_ant_select(frame[:10], channel)), str(channel)))
+
+    bad = bytearray(build_ant_select(2)[:10])
+    bad[8] = 1
+    try:
+        parse_ant_select(bytes(bad), 2)
+        cases.append(("选路通道不符应抛错", "未抛", "抛出"))
+    except ValueError:
+        cases.append(("选路通道不符应抛错", "抛出", "抛出"))
 
     passed = 0
     for name, got, want in cases:
@@ -269,13 +267,13 @@ def _roundtrip():
     应答帧比下发帧多一个状态字节，不能拿下发帧来解。
     """
     data = bytes([0xAA, 0x00, 0x2C, 0x01])
-    body = bytes([0x00, 0x00, 0x01, 0x06, 0x00]) + data
+    body = bytes([0x00, 0x00, 0x02, 0x02, 0x00]) + data
     chk = _xor(body)
     length = len(body) + 1
     frame = bytes([HEAD1, HEAD2, length & 0xFF, 0x00]) + _escape(body) + bytes([chk])
     try:
         cmd, st, got, rule = parse(frame)
-        return str(cmd == CMD_PAY and st == 0 and got == data and rule == "cmd")
+        return str(cmd == CMD_ANTICOLL and st == 0 and got == data and rule == "cmd")
     except ValueError:
         return "False"
 
