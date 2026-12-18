@@ -55,6 +55,7 @@ ACTION_LABELS = {
     "topup_lf": "低频卡充值",
     "bind_tag": "柜格标签入库",
     "return_tag": "退回入库",
+    "delete_tag": "删除标签",
     "review_session": "核对领用会话",
     "login": "管理员登录",
     "logout": "退出管理",
@@ -589,6 +590,7 @@ class App(tk.Tk):
         self.return_reason = ttk.Entry(actions, width=24)
         self.return_reason.pack(side="left")
         self._node_button(actions, "退回入库", self.do_return_tag).pack(side="left", padx=6)
+        ttk.Button(actions, text="删除标签", command=self.do_delete_tag).pack(side="right")
         table.pack(fill="both", expand=True)
 
     def _build_diagnostics(self):
@@ -1659,6 +1661,39 @@ class App(tk.Tk):
             self.refresh_audit()
 
     @_guarded
+    def do_delete_tag(self):
+        selected = self.tag_tree.selection()
+        item = self.tag_index.get(selected[0]) if selected else None
+        if item is None:
+            messagebox.showinfo("删除标签", "请先在台账中选中要删除的标签。")
+            return
+        uid = item["uid"]
+        goods = self.tag_tree.set(selected[0], "goods")
+        if item["status"] == "in_stock":
+            effect = "删除后可重新绑定该柜格。请同步移走或更换原标签。"
+        elif item["status"] == "borrowed":
+            effect = "该包装已领用，删除后将无法通过原记录退回入库。"
+        else:
+            messagebox.showinfo("删除标签", "请先核对标签状态。")
+            return
+        if not messagebox.askyesno(
+                "确认删除标签",
+                f"确定删除柜格 {item['slot']} 的「{goods}」标签 {uid} 吗？\n\n"
+                f"{effect}\n历史流水和账户余额不变。",
+                icon="warning", default="no"):
+            return
+        try:
+            operation_id = self.service.delete_tag(item, source="gui")
+        except Exception as exc:
+            self._action_failed("删除标签失败", exc)
+            self.refresh_tag_items()
+            return
+        self.refresh_tag_items()
+        self.refresh_goods()
+        self.refresh_audit()
+        self.log(f"已删除标签 {uid} 的绑定（操作 {operation_id[:8]}）")
+
+    @_guarded
     def do_return_tag(self):
         selected = self.tag_tree.selection()
         item = self.tag_index.get(selected[0]) if selected else None
@@ -2121,6 +2156,21 @@ def selftest():
                   and app.nb.index(app.tab_tags) == app.nb.index(app.tab_admin) + 1
                   and app.tag_tree.master.master == app.tab_tags
                   and len(app.tag_tree.get_children()) == 2)
+
+            row = next(row for row, item in app.tag_index.items() if item["slot"] == 1)
+            app.tag_tree.selection_set(row)
+            with patch.object(messagebox, "askyesno", return_value=False):
+                app.do_delete_tag()
+            settle()
+            check("取消删除保留标签", len(app.ledger.list_tag_items()) == 2)
+            app.do_delete_tag()
+            settle()
+            check("删除仅解除选中绑定并刷新可领用清单",
+                  app.ledger.get_tag_item(T1.hex().upper()) is None
+                  and len(app.tag_index) == len(app.goods_index) == 1)
+            app.service.bind_tag(1, 1)
+            app.refresh_goods()
+            check("释放的柜格可以重新入库", len(app.goods_index) == 2)
 
             app.nb.select(app.tab_diagnostics)
             app.service.logout(source="gui")

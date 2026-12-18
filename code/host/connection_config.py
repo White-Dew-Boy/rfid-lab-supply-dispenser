@@ -1,6 +1,5 @@
 """保存上位机最近一次成功的连接配置。"""
 
-import os
 from pathlib import Path
 import re
 import sys

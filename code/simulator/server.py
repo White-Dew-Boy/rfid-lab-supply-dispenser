@@ -54,11 +54,11 @@ class NodeHandler(BaseRequestHandler):
 
 
 class NodeServer(TCPServer):
-    def __init__(self, port, node, frame_slice):
+    def __init__(self, port, node, frame_slice, ip="127.0.0.1"):
         self.node = node
         self.frame_slice = frame_slice
         self.stopping = Event()
-        super().__init__(("127.0.0.1", port), NodeHandler)
+        super().__init__((ip, port), NodeHandler)
 
 
 @contextmanager
@@ -68,10 +68,10 @@ def serve_nodes(hf, lock, lf=None, hf_port=0, lock_port=0, lf_port=0):
 
     端口 0 由系统分配。未提供低频节点时返回的低频地址为 None。
     """
-    servers = [NodeServer(hf_port, hf, hf_frame_slice),
-               NodeServer(lock_port, lock, lock_frame_slice)]
+    servers = [NodeServer(hf_port, hf, hf_frame_slice, "192.168.0.100"),
+               NodeServer(lock_port, lock, lock_frame_slice, "192.168.0.101")]
     if lf is not None:
-        servers.append(NodeServer(lf_port, lf, lf_frame_slice))
+        servers.append(NodeServer(lf_port, lf, lf_frame_slice, "192.168.0.102"))
     threads = []
     try:
         for server in servers:

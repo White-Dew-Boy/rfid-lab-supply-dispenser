@@ -350,6 +350,26 @@ class Ledger:
         row = self.db.execute("SELECT * FROM tag_items WHERE uid=?", (uid,)).fetchone()
         return dict(row) if row else None
 
+    def delete_tag_item(self, expected, actor, source):
+        """只移除确认过的绑定，保留历史流水和实际盘点结果。"""
+        uid = expected["uid"]
+        operation_id = uuid.uuid4().hex
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.has_unfinished_session(cabinet="main"):
+                raise ValueError("请先处理未结束的领用会话，再删除标签")
+            item = self.get_tag_item(uid)
+            if item != expected:
+                raise ValueError("标签记录已变化，请刷新台账后重新选择")
+            if item["status"] not in ("in_stock", "borrowed"):
+                raise ValueError("标签状态待核对，不能删除")
+            self.db.execute("DELETE FROM tag_items WHERE uid=?", (uid,))
+            self._insert_audit(
+                operation_id, actor, source, "delete_tag", target_uid=uid,
+                target_device=f"slot {item['slot']}",
+                detail=f"删除标签绑定，耗材编号 {item['goods_id']}，原状态 {item['status']}")
+        return operation_id
+
     def return_tag_item(self, uid, slot, actor, source, reason, snapshot):
         """恢复一个已领用包装的库存，并在同一事务记录盘点与审计。"""
         operation_id = uuid.uuid4().hex
@@ -783,11 +803,6 @@ class Ledger:
              str(target_device), amount_cents, balance_before, balance_after,
              status, detail, ledger_id),
         )
-
-    def add_denied_audit(self, source, action, target_uid="", target_device="",
-                         detail="", amount_cents=None):
-        self.record_audit(uuid.uuid4().hex, "", source, action, target_uid, target_device,
-                          amount_cents=amount_cents, status="denied", detail=detail)
 
     def finish_audit(self, operation_id, status, detail="", balance_after=None,
                      ledger_id=None, finished=True):

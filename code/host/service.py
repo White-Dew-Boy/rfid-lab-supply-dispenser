@@ -1325,6 +1325,15 @@ class Service:
                 "trusted": snapshot is not None, "snapshot": snapshot,
                 "detail": snap_detail, "operation_id": operation_id}
 
+    def delete_tag(self, item, source=None):
+        actor = self._require_admin("delete_tag", source, target_uid=item["uid"])
+        self._require_ledger()
+        with self._device_session(require_transport=False):
+            try:
+                return self.ledger.delete_tag_item(item, actor, source or self.source)
+            except ValueError as exc:
+                raise ServiceError(str(exc)) from None
+
     def return_tag(self, uid, slot, reason, source=None):
         """复扫确认原包装已放回指定柜格，只恢复库存。"""
         uid = uid.strip().upper()
