@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-lock_node 帧协议：Modbus RTU，与固件 Write_Sense / Read_Sense 对齐
+lock_node 帧协议：Modbus RTU，串口与 WiFi 透传共用
 
 帧格式取自固件 cal_crc 的调用方式与已有分支，非推测：
 
@@ -11,7 +11,7 @@ lock_node 帧协议：Modbus RTU，与固件 Write_Sense / Read_Sense 对齐
             从机  <从机号> 10 <起始高> <起始低> <数量高> <数量低> <CRC 低> <CRC 高>
 
 CRC：CRC-16/MODBUS，多项式 0xA001 反射，初值 0xFFFF，低位先发。
-  与固件 crc.c 的 cal_crc 一致，对从机号到最后一个数据字节计算。
+  从从机号算到最后一个数据字节。
 
 本课设新增的寄存器：
   0x0080  开锁保持时长，单位毫秒，只写 2 字节，全 0 视为非法
@@ -20,12 +20,6 @@ CRC：CRC-16/MODBUS，多项式 0xA001 反射，初值 0xFFFF，低位先发。
 
 已有寄存器（实训 1 使用）：0x0000 至 0x0003 节点地址，由 FF 30 开头的专用帧配置。
 """
-
-if __package__:
-    from .rfid_proto import _xor
-else:
-    from rfid_proto import _xor
-
 
 def crc16(buf):
     """CRC-16/MODBUS，与固件 cal_crc 同参数。"""
@@ -53,25 +47,12 @@ def build_read(slave, start, count):
 
 
 def build_unlock(slave):
-    """
-    开锁帧，写寄存器 0x0078，数据固定 00 01。
-
-    固件 0x78 分支的判定是 RX1_Buffer[8] == 0x01 则驱动继电器，
-    因此数据第 2 字节必须是 01，与实训 1 的 APP 帧
-    0C 10 00 78 00 01 02 00 01 35 78 一致。这里的 00 01 是动作触发位，
-    不参与保持时长的计算，时长由寄存器 0x0080 单独给出。
-    """
+    """写 0x0078 时两个动作字节固定为 00 01，保持时长由 0x0080 控制。"""
     return _with_crc(bytes([slave, 0x10, 0x00, 0x78, 0x00, 0x01, 0x02, 0x00, 0x01]))
 
 
 def build_write(slave, start, values):
-    """
-    写多个寄存器，values 为寄存器值列表，每个占两字节低位在前。
-
-    字节序由固件决定：Write_Sense 把 RX1_Buffer[7] 存入 cfg_buf[2]、
-    RX1_Buffer[8] 存入 cfg_buf[3]，而 cfg_get_ms 按 (cfg_buf[3]<<8)|cfg_buf[2]
-    还原，因此寄存器值必须先低字节、后高字节。800 ms 实测帧为 20 03。
-    """
+    """配置寄存器的值按低字节在前编码。800 ms 对应 20 03。"""
     payload = bytearray()
     for v in values:
         payload.append(v & 0xFF)
@@ -103,6 +84,8 @@ def parse_response(frame, expect_slave=None):
         raise ValueError("从机号不符 期望 %02X 实际 %02X" % (expect_slave, slave))
 
     if func & 0x80:
+        if frame[2] == 0x06:
+            raise ValueError("门禁正在执行上一次开锁，拒绝本次操作（06）")
         raise ValueError("从机异常应答 功能码 %02X 异常码 %02X" % (func, frame[2]))
 
     if func == 0x03:
@@ -112,9 +95,7 @@ def parse_response(frame, expect_slave=None):
         return slave, func, bytes(frame[3:3 + n])
 
     if func == 0x10:
-        if len(frame) == 8:
-            return slave, func, bytes(frame[2:6])
-        if len(frame) == 11:
+        if len(frame) in (8, 11):
             return slave, func, bytes(frame[2:6])
         raise ValueError("写应答长度应为 8 或 11 实际 %d" % len(frame))
 
@@ -130,6 +111,8 @@ def parse_write_response(frame, slave, start, count):
     寄存器数量一致。返回 (从机号, 起始寄存器, 数量)。
     """
     frame = bytes(frame)
+    if len(frame) == 5 and frame[1] == 0x90:
+        parse_response(frame, expect_slave=slave)
     if len(frame) not in (8, 11):
         raise ValueError("写应答长度应为 8 或 11，实际 %d" % len(frame))
     c = crc16(frame[:-2])
@@ -150,12 +133,7 @@ def parse_write_response(frame, slave, start, count):
 
 
 def regs_from_bytes(buf):
-    """
-    把读应答的数据区按两字节一寄存器解析成整数列表，低位在前。
-
-    实测应答 0C 03 06 D0 07 00 00 01 00 表示时长 2000 ms、次数 0、版本 1，
-    与 Read_Sense 中 mbus_Sendbuf[3]=cfg_buf[2]（低字节）的顺序一致。
-    """
+    """将配置应答按小端序解码为时长、次数和版本。"""
     if len(buf) % 2:
         raise ValueError("数据字节数为奇数 %d" % len(buf))
     return [buf[i] | (buf[i + 1] << 8) for i in range(0, len(buf), 2)]

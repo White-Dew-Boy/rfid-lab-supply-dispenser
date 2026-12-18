@@ -15,6 +15,7 @@
 """
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 import os
 import sqlite3
@@ -23,6 +24,7 @@ import time
 import uuid
 
 import lf_proto as lf
+import link
 import lock_proto as lp
 import rfid_proto as rp
 from auth import AuthError
@@ -36,6 +38,10 @@ try:
     import fcntl
 except ImportError:                                  # pragma: no cover - Windows
     fcntl = None
+
+HF_ATTEMPTS = 4
+TRANSIENT_STATUS = (26, 27, 28, 29)
+
 
 class SerialTransport:
     """真机传输。三个节点各占一条串口，波特率 9600-8-N-1。"""
@@ -73,28 +79,35 @@ class SerialTransport:
         self.sl = None
         self.sf = None
 
-    def _xfer(self, port, frame, expect_min):
+    def _xfer(self, port, frame, frame_slice):
         port.reset_input_buffer()
         port.write(frame)
         port.flush()
         buf = bytearray()
-        deadline = time.time() + self.timeout * 4
-        while time.time() < deadline:
-            chunk = port.read(256)
-            if chunk:
-                buf += chunk
-                if len(buf) >= expect_min:
-                    break
-            else:
+        deadline = time.monotonic() + self.timeout * 4
+        while time.monotonic() < deadline:
+            # 只阻塞等首字节，随后取走已到达的数据，按协议判断帧尾。
+            chunk = port.read(min(256, port.in_waiting or 1))
+            if not chunk:
                 if buf:
                     break
+                continue
+            buf.extend(chunk)
+            span = frame_slice(buf)
+            if span is not None:
+                start, end = span
+                return bytes(buf[start:end])
         return bytes(buf)
 
     def xfer_hf(self, frame):
-        return self._xfer(self.sp, frame, 10)
+        return self._xfer(self.sp, frame, link.hf_frame_slice)
 
     def xfer_lock(self, frame):
-        return self._xfer(self.sl, frame, 8)
+        def response_slice(buf):
+            end = link.lock_response_end(buf, len(frame))
+            return (0, end) if end is not None else None
+
+        return self._xfer(self.sl, frame, response_slice)
 
     def xfer_lf(self, frame=None):
         if self.sf is None:
@@ -123,15 +136,32 @@ class ServiceError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class InventorySettings:
+    stable_rounds: int = 2
+    max_rounds: int = 5
+    antenna_settle_ms: int = 50
+    slot_interval_ms: int = 0
+    round_interval_ms: int = 100
+
+    def __post_init__(self):
+        if not 1 <= self.stable_rounds <= self.max_rounds:
+            raise ValueError("[inventory] 需要满足 1 <= stable_rounds <= max_rounds")
+        if min(self.antenna_settle_ms, self.slot_interval_ms, self.round_interval_ms) < 0:
+            raise ValueError("[inventory] 等待时间不能为负数")
+
+
 class Service:
     def __init__(self, transport, ledger, auth=None, source="gui", slots=None,
-                 hf_mode="multi"):
+                 inventory=None):
         self.t = transport
         self.ledger = ledger
         self.auth = auth
         self.source = source
-        self.hf_mode = hf_mode if hf_mode in ("single", "multi") else "multi"
         self.slots = tuple(int(s) for s in (slots or (1, 2)))
+        self.inventory = inventory or InventorySettings()
+        self.lock_hold_ms = None
+        self.lock_ready_at = 0.0
         self._device_lock = threading.RLock()
 
     # ---------------------------------------------------------------- 前置检查
@@ -276,20 +306,68 @@ class Service:
             pass
 
     # ---------------------------------------------------------------- 卡与节点
-    def _request_card(self):
-        r = self.t.xfer_hf(rp.build(rp.CMD_REQUEST, bytes([0x52])))
-        cmd, status, _, _ = rp.parse(r)
+    def _read_hf_once(self, channel):
+        if channel is not None:
+            self._select_antenna(channel)
+            if self.inventory.antenna_settle_ms:
+                time.sleep(self.inventory.antenna_settle_ms / 1000)
+        frame = self.t.xfer_hf(rp.build(rp.CMD_REQUEST, b"\x52"))
+        cmd, status, atqa, _ = rp.parse(frame)
         if cmd != rp.CMD_REQUEST:
             raise ServiceError("寻卡应答的命令码不匹配")
-        return status
+        if status == 0 and len(atqa) != 2:
+            raise ServiceError("寻卡应答应包含 2 字节 ATQA")
+        if status and atqa:
+            if status not in TRANSIENT_STATUS or len(atqa) != 4:
+                raise ServiceError("寻卡异常应答长度错误")
+            rp.parse(frame, checksum="cmd")
+        if status or channel is None:
+            return status, atqa
+
+        frame = self.t.xfer_hf(rp.build(rp.CMD_ANTICOLL))
+        cmd, status, uid, _ = rp.parse(frame)
+        if cmd != rp.CMD_ANTICOLL:
+            raise ServiceError("防冲突应答命令码不匹配")
+        if status == 0 and len(uid) != 4:
+            raise ServiceError("防冲突应答应包含 4 字节 UID")
+        if status and status not in TRANSIENT_STATUS:
+            raise ServiceError("防冲突失败：" + rp.fault_text(status))
+        return status, uid
+
+    @staticmethod
+    def _rf_detail(status, payload):
+        text = rp.fault_text(status)
+        if status in TRANSIENT_STATUS and payload and len(payload) == 4:
+            text += " [IRQ=%02X ERR=%02X FIFO=%d 末字节位数=%d]" % tuple(payload)
+        return text
+
+    def _read_hf(self, channel, notes=None):
+        """盘点必须选路，出现异常时保留最后一次故障现场。"""
+        fault = None
+        for attempt in range(1, HF_ATTEMPTS + 1):
+            status, payload = self._read_hf_once(channel)
+            if status == 0:
+                return status, payload
+            if status not in TRANSIENT_STATUS:
+                # 本轮已有射频错误时，后续无卡应答不能作为空柜证据。
+                if fault is not None and status == 20:
+                    return fault
+                return status, None
+            fault = status, payload
+            if notes is not None:
+                notes.append(f"柜格 {channel} 第 {attempt} 次读取：{self._rf_detail(status, payload)}")
+        return fault
 
     def ping_hf(self):
-        status = self._request_card()
-        if status in (13, 20):  # 无卡或寻卡失败，应答本身有效。
-            return False
-        if status != 0:
+        """只探测当前通道，合法的射频故障应答也证明节点在线。"""
+        status, payload = self._read_hf_once(None)
+        if status in TRANSIENT_STATUS:
+            return "在线，当前天线" + self._rf_detail(status, payload)
+        if status == 20:
+            return "在线，当前天线无卡"
+        if status:
             raise ServiceError(rp.fault_text(status))
-        return True
+        return "在线，当前天线有卡"
 
     # ---------------------------------------------------------------- 低频链路
     def _require_lf(self):
@@ -322,45 +400,28 @@ class Service:
         response = self.t.xfer_hf(frame)
         return rp.parse_ant_select(response, channel)
 
-    def _slot_uid(self, channel=None):
-        """
-        读取一个柜格的标签，返回 {"state": "tag"/"empty"/"unknown"}。
-
-        多路模式先发 0x11FF 选路并核对回显；单路模式直接寻卡。
-        只有经过固件区分、定义为“未探测到标签”的状态码 20 才作为空柜；
-        通用无卡、射频应答异常、超时、选路失败和校验错误都归为 unknown。
-        """
-        if self.hf_mode == "multi":
-            self._select_antenna(channel)
-        status = self._request_card()
+    def _slot_uid(self, channel, notes=None):
+        """只有寻卡明确返回 20 才将柜格视为空。"""
+        try:
+            status, uid = self._read_hf(channel, notes)
+        except ServiceError as exc:
+            return {"state": "unknown", "uid": None, "detail": str(exc)}
         if status == 20:
             return {"state": "empty", "uid": None, "detail": ""}
-        if status != 0:
-            return {"state": "unknown", "uid": None,
-                    "detail": "寻卡返回 %s" % rp.fault_text(status)}
+        if status:
+            return {"state": "unknown", "uid": None, "detail": self._rf_detail(status, uid)}
+        return {"state": "tag", "uid": uid.hex().upper(), "detail": ""}
 
-        response = self.t.xfer_hf(rp.build(rp.CMD_ANTICOLL))
-        cmd, st, data, _ = rp.parse(response)
-        if cmd != rp.CMD_ANTICOLL:
-            return {"state": "unknown", "uid": None,
-                    "detail": "防冲突应答命令码不匹配"}
-        if st != 0:
-            return {"state": "unknown", "uid": None,
-                    "detail": "防冲突失败：%s" % rp.fault_text(st)}
-        if len(data) < 4:
-            return {"state": "unknown", "uid": None,
-                    "detail": "UID 长度不足 %d 字节" % len(data)}
-        return {"state": "tag", "uid": bytes(data[:4]).hex().upper(), "detail": ""}
-
-    def _inventory_round(self, slots):
-        """一轮全柜盘点。返回 (逐柜格结果, 本轮是否有效, 说明)。"""
+    def _inventory_round(self, slots, notes):
         results = {}
         seen = {}
         ok = True
         detail = ""
-        for slot in slots:
+        for index, slot in enumerate(slots):
+            if index and self.inventory.slot_interval_ms:
+                time.sleep(self.inventory.slot_interval_ms / 1000)
             try:
-                result = self._slot_uid(slot)
+                result = self._slot_uid(slot, notes)
             except Exception as exc:
                 result = {"state": "unknown", "uid": None, "detail": str(exc)}
             results[slot] = result
@@ -381,24 +442,29 @@ class Service:
                     seen[uid] = slot
         return results, ok, detail
 
-    def _trusted_snapshot(self, slots=None, rounds=3, max_attempts=5):
+    def _trusted_snapshot(self, slots=None, rounds=None, max_attempts=None):
         """
         连续多轮一致的有效全柜盘点才返回快照，否则返回 (None, 说明, 最后一轮)。
 
         任一轮出现选路失败、超时、校验错误或重复 UID 都会中断连续计数。
         """
+        rounds = self.inventory.stable_rounds if rounds is None else rounds
+        max_attempts = self.inventory.max_rounds if max_attempts is None else max_attempts
         slots = tuple(slots or self.slots)
         last_signature = None
         stable = 0
         last_results = None
         last_detail = ""
-        for _attempt in range(max_attempts):
-            results, ok, detail = self._inventory_round(slots)
+        notes = []
+        for attempt in range(max_attempts):
+            if attempt and self.inventory.round_interval_ms:
+                time.sleep(self.inventory.round_interval_ms / 1000)
+            results, ok, detail = self._inventory_round(slots, notes)
             last_results = results
             if not ok:
                 stable = 0
                 last_signature = None
-                last_detail = detail
+                last_detail = f"第 {attempt + 1} 轮，{detail}"
                 continue
             signature = tuple(
                 (slot, results[slot]["state"], results[slot]["uid"]) for slot in slots)
@@ -407,7 +473,6 @@ class Service:
             else:
                 last_signature = signature
                 stable = 1
-            last_detail = ""
             if stable >= rounds:
                 snapshot = {
                     "slots": {
@@ -416,12 +481,15 @@ class Service:
                         for slot in slots
                     },
                     "channels": [int(slot) for slot in slots],
-                    "hf_mode": self.hf_mode,
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "rounds": rounds,
+                    "notes": notes,
                 }
                 return snapshot, "", results
-        return None, last_detail or "连续有效盘点不足 %d 轮" % rounds, last_results
+        reason = "连续有效盘点不足 %d 轮" % rounds
+        if last_detail:
+            reason += "，最近异常在" + last_detail
+        return None, reason, last_results
 
     def last_snapshot(self):
         """读取最近一次可信盘点快照。没有快照时返回 None。"""
@@ -511,7 +579,7 @@ class Service:
 
     def health_check(self, slave=0x0C):
         """
-        只读探测两个节点是否仍然可通信。
+        只读探测三个节点是否仍然可通信。
 
         只发寻卡帧和读门禁配置，不做防冲突与选卡，不改变当前卡片状态。
         与业务写操作共用设备锁；节点被其他进程占用时返回 busy。
@@ -521,9 +589,10 @@ class Service:
         try:
             with self._device_session(wait=0.2):
                 try:
-                    status = self._request_card()
-                    result["hf"] = True
-                    result["hf_detail"] = rp.fault_text(status)
+                    status, payload = self._read_hf_once(None)
+                    result["hf"] = status in (0, 20) or status in TRANSIENT_STATUS
+                    result["hf_warning"] = status in TRANSIENT_STATUS
+                    result["hf_detail"] = self._rf_detail(status, payload)
                 except Exception as exc:
                     result["hf_detail"] = str(exc)
                 try:
@@ -538,7 +607,11 @@ class Service:
                     else:
                         result["lf_detail"] = str(exc)
                 try:
-                    cfg = self.lock_config(slave, tries=1)
+                    if time.monotonic() < self.lock_ready_at:
+                        result["lock_busy"] = True
+                        return result
+                    cfg = self.lock_config(slave)
+                    result["gate"] = cfg
                     result["lock"] = True
                     result["lock_detail"] = "%d ms" % cfg["hold_ms"]
                 except Exception as exc:
@@ -551,22 +624,19 @@ class Service:
         return result
 
     def _lock_xfer(self, frame, slave, tries=3):
-        """
-        门禁收发带重试。固件在继电器动作期间主循环被延时占用，
-        此间到达的帧不被处理，因此单次超时属正常，重发即可。
-
-        开锁帧可能重复触发继电器，调用方对开锁只允许一次发送。
-        """
-        last = None
-        for attempt in range(tries):
-            r = self.t.xfer_lock(frame)
+        """只有读寄存器允许重试。写请求即使丢失应答也不能自动重发。"""
+        remaining = self.lock_ready_at - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        attempts = max(1, tries) if frame[1] == 0x03 else 1
+        for attempt in range(attempts):
             try:
+                r = self.t.xfer_lock(frame)
                 return lp.parse_response(r, expect_slave=slave)
-            except ValueError as exc:
-                last = exc
-                if attempt + 1 < tries:
-                    time.sleep(0.8)
-        raise last
+            except (OSError, ValueError):
+                if attempt + 1 == attempts:
+                    raise
+                time.sleep(0.8)
 
     def lock_config(self, slave, tries=3):
         self._require_transport()
@@ -574,19 +644,15 @@ class Service:
         if function != 0x03 or len(data) != 6:
             raise ServiceError("门禁配置应答的功能码或数据长度不匹配")
         vals = lp.regs_from_bytes(data)
+        self.lock_hold_ms = vals[0]
         return {"hold_ms": vals[0], "count": vals[1], "version": vals[2]}
 
     def _open_gate(self, slave):
-        """
-        发一次开锁指令，再读配置。开锁不自动重发，避免重复触发继电器。
-
-        读配置放在开锁之后。开锁本身会占住固件主循环一个完整时长，
-        先读再开会让下一次领用的读配置撞上尚未结束的动作。
-        """
-        response = self.t.xfer_lock(lp.build_unlock(slave))
-        lp.parse_write_response(response, slave, 0x0078, 1)
-        cfg = self.lock_config(slave)
-        return {"hold_ms": cfg["hold_ms"], "count": cfg["count"]}
+        """手动开柜后等固件更新计数，再查询一次。"""
+        if self.lock_hold_ms is None:
+            self.lock_config(slave)
+        self._send_unlock_once(slave)
+        return self.lock_config(slave)
 
     def manual_open_gate(self, slave=0x0C, source=None):
         """管理员手动开门。与领用后的自动开锁分开审计。"""
@@ -643,26 +709,27 @@ class Service:
         本函数不重发开锁。
         """
         frame = lp.build_unlock(slave)
-        response = self.t.xfer_lock(frame)
-        lp.parse_write_response(response, slave, 0x0078, 1)
         try:
-            return self.lock_config(slave, tries=1)["hold_ms"]
-        except Exception:
-            return None
+            response = self.t.xfer_lock(frame)
+            lp.parse_write_response(response, slave, 0x0078, 1)
+        finally:
+            # 固件先回显，再驱动继电器并保存计数。丢失回显也可能已经执行。
+            self.lock_ready_at = time.monotonic() + (self.lock_hold_ms or 2000) / 1000 + 0.3
+        return self.lock_hold_ms
 
     @staticmethod
     def _session_layout(session):
-        """从开柜前快照读取会话使用的柜格集合和高频模式。"""
+        """从开柜前快照读取会话使用的柜格集合。"""
         try:
             data = json.loads(session["snapshot_before"])
         except (TypeError, ValueError):
-            return None, None, "开柜前快照无法解析"
+            return None, "开柜前快照无法解析"
         channels = data.get("channels")
         if not channels:
             channels = [int(key) for key in data.get("slots", {}).keys()]
         if not channels:
-            return None, None, "开柜前快照缺少柜格"
-        return sorted(int(slot) for slot in channels), data.get("hf_mode"), ""
+            return None, "开柜前快照缺少柜格"
+        return sorted(int(slot) for slot in channels), ""
 
     def _evaluate_after(self, session, snapshot, slots):
         """按会话开柜前快照的柜格集合判定关柜后结果。"""
@@ -817,16 +884,10 @@ class Service:
                     session_id, "开锁指令尚未发送，取消并释放占用")
                 return self._session_view(session)
 
-            expected_slots, session_mode, layout_error = self._session_layout(session)
+            expected_slots, layout_error = self._session_layout(session)
             if layout_error:
                 session = self.ledger.mark_session_review(
                     session_id, "无法按原会话复盘：%s" % layout_error)
-                return self._session_view(session)
-            if session_mode and session_mode != self.hf_mode:
-                session = self.ledger.mark_session_review(
-                    session_id,
-                    "高频模式已从 %s 变为 %s，不能按原会话自动结算"
-                    % (session_mode, self.hf_mode))
                 return self._session_view(session)
             if set(int(slot) for slot in expected_slots) != set(self.slots):
                 session = self.ledger.mark_session_review(
@@ -1354,6 +1415,7 @@ class Service:
                 detail="开锁时长 → %d ms" % hold_ms)
             try:
                 self._lock_xfer(lp.build_write(slave, 0x0080, [hold_ms]), slave)
+                self.lock_hold_ms = int(hold_ms)
             except Exception as exc:
                 self.ledger.finish_audit(operation_id, "failed", "写入开锁时长失败：%s" % exc)
                 raise ServiceError("写入开锁时长失败：%s" % exc) from None
@@ -1445,7 +1507,7 @@ class Service:
         out = ["传输：%s" % (self.t.name if self.t is not None else "未连接")]
         try:
             self._require_transport()
-            out.append("高频节点：%s" % ("在线" if self.ping_hf() else "在线，未检测到卡片"))
+            out.append("高频节点：%s" % self.ping_hf())
         except Exception as exc:
             out.append("高频节点：异常 %s" % exc)
         try:

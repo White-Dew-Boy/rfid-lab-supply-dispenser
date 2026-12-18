@@ -7,20 +7,20 @@
 
   <Targets>
     <Target>
-      <TargetName>射频读写卡器</TargetName>
+      <TargetName>lf_node</TargetName>
       <ToolsetNumber>0x0</ToolsetNumber>
       <ToolsetName>MCS-51</ToolsetName>
       <uAC6>8</uAC6>
       <TargetOption>
         <TargetCommonOption>
-          <Device>SST89E554RC</Device>
-          <Vendor>SST</Vendor>
-          <Cpu>IRAM(0-0xFF) IROM(0-0x7FFF) CLOCK(40000000)</Cpu>
+          <Device>STC11F02</Device>
+          <Vendor>STC-STC11</Vendor>
+          <Cpu>IRAM(0-0xFF) IROM(0-0x7FF) CLOCK(11059200)</Cpu>
           <FlashUtilSpec></FlashUtilSpec>
-          <StartupFile></StartupFile>
+          <StartupFile>"LIB\STARTUP.A51" ("Standard 8051 Startup Code")</StartupFile>
           <FlashDriverDll></FlashDriverDll>
-          <DeviceId></DeviceId>
-          <RegisterFile>SST89x5x4.H</RegisterFile>
+          <DeviceId>0</DeviceId>
+          <RegisterFile>STC11.H</RegisterFile>
           <MemoryEnv></MemoryEnv>
           <Cmp></Cmp>
           <Asm></Asm>
@@ -33,11 +33,11 @@
           <SFDFile></SFDFile>
           <bCustSvd>0</bCustSvd>
           <UseEnv>0</UseEnv>
-          <BinPath>C:\Keil\C51\BIN\</BinPath>
+          <BinPath></BinPath>
           <IncludePath></IncludePath>
           <LibPath></LibPath>
-          <RegisterFilePath>SST\</RegisterFilePath>
-          <DBRegisterFilePath>SST\</DBRegisterFilePath>
+          <RegisterFilePath>STC\</RegisterFilePath>
+          <DBRegisterFilePath>STC\</DBRegisterFilePath>
           <TargetStatus>
             <Error>0</Error>
             <ExitCodeStop>0</ExitCodeStop>
@@ -45,8 +45,8 @@
             <NotGenerated>0</NotGenerated>
             <InvalidFlash>1</InvalidFlash>
           </TargetStatus>
-          <OutputDirectory>.\</OutputDirectory>
-          <OutputName>SL601F</OutputName>
+          <OutputDirectory>.\out\</OutputDirectory>
+          <OutputName>lf_node</OutputName>
           <CreateExecutable>1</CreateExecutable>
           <CreateLib>0</CreateLib>
           <CreateHexFile>1</CreateHexFile>
@@ -110,11 +110,11 @@
           <SimDllName>S8051.DLL</SimDllName>
           <SimDllArguments></SimDllArguments>
           <SimDlgDll>DP51.DLL</SimDlgDll>
-          <SimDlgDllArguments>-pS554R</SimDlgDllArguments>
+          <SimDlgDllArguments>-p51</SimDlgDllArguments>
           <TargetDllName>S8051.DLL</TargetDllName>
           <TargetDllArguments></TargetDllArguments>
           <TargetDlgDll>TP51.DLL</TargetDlgDll>
-          <TargetDlgDllArguments>-pS554R</TargetDlgDllArguments>
+          <TargetDlgDllArguments>-p51</TargetDlgDllArguments>
         </DllOption>
         <DebugOption>
           <OPTHX>
@@ -138,18 +138,18 @@
           </Simulator>
           <Target>
             <UseTarget>0</UseTarget>
-            <LoadApplicationAtStartup>0</LoadApplicationAtStartup>
+            <LoadApplicationAtStartup>1</LoadApplicationAtStartup>
             <RunToMain>0</RunToMain>
-            <RestoreBreakpoints>0</RestoreBreakpoints>
-            <RestoreWatchpoints>0</RestoreWatchpoints>
-            <RestoreMemoryDisplay>0</RestoreMemoryDisplay>
+            <RestoreBreakpoints>1</RestoreBreakpoints>
+            <RestoreWatchpoints>1</RestoreWatchpoints>
+            <RestoreMemoryDisplay>1</RestoreMemoryDisplay>
             <RestoreFunctions>0</RestoreFunctions>
-            <RestoreToolbox>0</RestoreToolbox>
+            <RestoreToolbox>1</RestoreToolbox>
             <RestoreTracepoints>0</RestoreTracepoints>
             <RestoreSysVw>1</RestoreSysVw>
           </Target>
           <RunDebugAfterBuild>0</RunDebugAfterBuild>
-          <TargetSelection>0</TargetSelection>
+          <TargetSelection>-1</TargetSelection>
           <SimDlls>
             <CpuDll></CpuDll>
             <CpuDllArguments></CpuDllArguments>
@@ -168,7 +168,7 @@
         </DebugOption>
         <Utilities>
           <Flash1>
-            <UseTargetDll>1</UseTargetDll>
+            <UseTargetDll>0</UseTargetDll>
             <UseExternalTool>0</UseExternalTool>
             <RunIndependent>0</RunIndependent>
             <UpdateFlashBeforeDebugging>0</UpdateFlashBeforeDebugging>
@@ -273,7 +273,7 @@
               <IRO>
                 <Type>1</Type>
                 <StartAddress>0x0</StartAddress>
-                <Size>0x8000</Size>
+                <Size>0x800</Size>
               </IRO>
               <IRA>
                 <Type>0</Type>
@@ -314,7 +314,7 @@
             <uAregs>0</uAregs>
             <UseInterruptVector>1</UseInterruptVector>
             <Fuzzy>3</Fuzzy>
-            <Optimize>8</Optimize>
+            <Optimize>9</Optimize>
             <WarningLevel>2</WarningLevel>
             <SizeSpeed>1</SizeSpeed>
             <ObjectExtend>1</ObjectExtend>
@@ -324,14 +324,14 @@
               <MiscControls></MiscControls>
               <Define></Define>
               <Undefine></Undefine>
-              <IncludePath></IncludePath>
+              <IncludePath>..</IncludePath>
             </VariousControls>
           </C51>
           <Ax51>
             <UseMpl>0</UseMpl>
             <UseStandard>1</UseStandard>
             <UseCase>0</UseCase>
-            <UseMod51>1</UseMod51>
+            <UseMod51>0</UseMod51>
             <VariousControls>
               <MiscControls></MiscControls>
               <Define></Define>
@@ -374,47 +374,12 @@
       </TargetOption>
       <Groups>
         <Group>
-          <GroupName>主程序</GroupName>
+          <GroupName>Source Group 1</GroupName>
           <Files>
             <File>
-              <FileName>MAIN.C</FileName>
+              <FileName>T5557-DX2.c</FileName>
               <FileType>1</FileType>
-              <FilePath>.\MAIN.C</FilePath>
-            </File>
-            <File>
-              <FileName>SlRc632.C</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\SlRc632.C</FilePath>
-            </File>
-          </Files>
-        </Group>
-        <Group>
-          <GroupName>ISO14443A</GroupName>
-          <Files>
-            <File>
-              <FileName>ISO14443A.C</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\ISO14443A.C</FilePath>
-            </File>
-          </Files>
-        </Group>
-        <Group>
-          <GroupName>ISO14443B</GroupName>
-          <Files>
-            <File>
-              <FileName>ISO14443B.C</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\ISO14443B.C</FilePath>
-            </File>
-          </Files>
-        </Group>
-        <Group>
-          <GroupName>ISO15693</GroupName>
-          <Files>
-            <File>
-              <FileName>ISO15693.C</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\ISO15693.C</FilePath>
+              <FilePath>.\T5557-DX2.c</FilePath>
             </File>
           </Files>
         </Group>

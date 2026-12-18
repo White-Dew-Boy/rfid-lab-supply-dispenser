@@ -1,13 +1,12 @@
 # RFID 实验箱节点固件
 
-本目录包含课设使用的三套节点源码，以及单格验证用的 3 号节点源码。工程使用 Keil C51。下表中的 HEX 是各工程配置的输出路径。
+本目录包含课设使用的三套节点源码。工程使用 Keil C51。下表中的 HEX 是各工程配置的输出路径。
 
 | 节点 | 工程 | 输出 | 上位机使用的命令 |
 | --- | --- | --- | --- |
-| 4 号低频 | [T5557-C51.uvproj](lf_node/T5557-C51.uvproj) | `lf_node/out/T5557-C51.hex` | `FF FF 0A` 读 EM4100 ID |
-| 2 号多路高频 | [RC632开发.uvproj](hf_multi_node/RC632开发.uvproj) | `hf_multi_node/out/ant.hex` | `0x11FF` 选通道、`0x0201` 寻卡、`0x0202` 读 UID |
-| 12 号门禁 | [Sub_Modbus.uvproj](lock_node/Sub_Modbus.uvproj) | `lock_node/out/Sub_Modbus.hex` | Modbus `0x0078` 开锁、`0x0080–0x0082` 配置 |
-| 3 号单路高频 | [RC632开发.uvproj](hf_node/RC632开发.uvproj) | `hf_node/SL601F.hex` | `0x0201` 寻卡、`0x0202` 读 UID |
+| 4 号低频 | [lf_node.uvproj](lf_node/lf_node.uvproj) | `lf_node/out/lf_node.hex` | `FF FF 0A` 读 EM4100 ID |
+| 2 号多路高频 | [hf_multi_node.uvproj](hf_multi_node/hf_multi_node.uvproj) | `hf_multi_node/out/hf_multi_node.hex` | `0x11FF` 选通道、`0x0201` 寻卡、`0x0202` 读 UID |
+| 12 号门禁 | [lock_node.uvproj](lock_node/lock_node.uvproj) | `lock_node/out/lock_node.hex` | Modbus `0x0078` 开锁、`0x0080–0x0082` 配置 |
 
 ## 4 号低频
 
@@ -18,7 +17,8 @@
 ## 高频和门禁
 
 - [2 号多路高频](hf_multi_node/README.md) 以实训 5「图书馆管理系统实验」源码为底稿。上电默认选通道 1，收到合法的选路请求后才发送选路回显。
-- 2 号和 3 号节点在两次寻卡都报告无标签时返回状态 20。任何一次射频异常且重试未成功时返回状态 29，避免上位机将异常计为空柜。
+- 四次寻卡都报告无标签才返回状态 20，重试未成功时保留射频故障码 26～29。
 - 12 号门禁对开锁、时长和次数写入检查单寄存器请求格式。开锁值为 `00 01`。从 `0x0080` 读取 3 个寄存器时返回课程设计配置，字节序沿用上位机协议。
+- 门禁收到开锁请求后先通过串口中断发送回显，再启动继电器。定时器 1 以 12T、8 位自动重载方式计时，定时器 0 仍用于串口分帧。开锁期间可读取配置，累计次数在继电器释放后增加一次。此时重复开锁或写配置会收到 Modbus 忙应答 `0x90 0x06`，不会延长开锁时间或排队执行。计数在收发空闲后写入 EEPROM，擦写期间仍会短暂关闭中断。
 
-本次交付为源码。已有本地 HEX 可能来自旧源码，现场以从本次工程生成的固件和 [课堂测试清单](../../docs/课堂测试清单.md) 的实测报文为准。
+四个工程共用本目录的板级寄存器头文件。请保留目录结构，用 Keil C51 重新生成各自的 HEX。现场以从本次工程生成的固件和 [课堂测试清单](../../docs/课堂测试清单.md) 的实测报文为准。

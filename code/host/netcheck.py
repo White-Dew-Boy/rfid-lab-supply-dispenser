@@ -1,24 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WiFi 链路自检工具。
-
-用法
-  python netcheck.py                     按 config.ini 探测两个真机节点
-  python netcheck.py --selftest          本机回环 + 模拟节点，跑业务与权限边界
-  python netcheck.py --hf 192.168.0.161:4001 --lock 192.168.0.166:4001
-  python netcheck.py --scan              只列出 config.ini 解析出的连接参数
-
---selftest 不需要任何硬件：在 127.0.0.1 起低频、高频和门禁三个 TCP 服务器，
-把 simulator 里的假节点接到 socket 上，再用 link.SocketTransport 与
-service.Service 跑低频卡号、按柜格盘点、领用会话、扣费、故障恢复和权限边界，
-验证 TCP 的粘包/拆包、超时与收发是否正常。同时使用临时 SQLite 和临时管理员
-凭据检查旧库迁移、旧配置读取和约束。改动 link.py 或 service.py 后先跑它。
-
-探测真机时如果连不上，先在上位机所在 PC 上确认：
-  1 节点已上电，S1 拨到中间（STC 串口与 WiFi 模块相连）
-  2 PC 已连上 12 号节点的 AP（FRO-RFID-xxxx，密码 12345678）
-  3 三个 TCP 地址与 config.ini 一致
-    （出厂低频 192.168.0.162、多路高频 192.168.0.160、门禁 192.168.0.166，端口 4001）
-"""
+"""用 --selftest 进行本地模拟回归，--scan 显示配置，默认探测实际节点。"""
 
 import argparse
 import json
@@ -39,42 +20,6 @@ import link
 import lock_proto as lp
 import rfid_proto as rp
 import service as svc
-
-
-def _command_of(frame):
-    body = rp._unescape(frame, 4, len(frame) - 1)
-    return body[2] | (body[3] << 8)
-
-
-class _ApplyThenFail:
-    """先让模拟节点执行，再对指定命令抛出超时，用于制造结果未知。"""
-
-    def __init__(self, inner, command):
-        self.inner = inner
-        self.command = command
-        self.failed = False
-
-    def __getattr__(self, name):
-        return getattr(self.inner, name)
-
-    def xfer_hf(self, frame):
-        command = _command_of(frame)
-        response = self.inner.xfer_hf(frame)
-        if command == self.command and not self.failed:
-            self.failed = True
-            raise TimeoutError("注入应答超时")
-        return response
-
-
-class _FailBefore(_ApplyThenFail):
-    """对指定命令不发给模拟节点，直接抛出写入失败。"""
-
-    def xfer_hf(self, frame):
-        command = _command_of(frame)
-        if command == self.command and not self.failed:
-            self.failed = True
-            raise TimeoutError("注入写入失败")
-        return self.inner.xfer_hf(frame)
 
 
 def _migration_cases(check):
@@ -185,7 +130,7 @@ def _recovery_lock_cases(check):
         seed.insert_lf_card("A1B2C3D4E5", "20240001", "张三", 2000)
         seed.insert_tag_item("11111111", 1, 1)
         snapshot = {"slots": {"1": {"state": "tag", "uid": "11111111"}},
-                    "channels": [1], "hf_mode": "multi"}
+                    "channels": [1]}
         session = seed.create_borrow_session(
             "A1B2C3D4E5", "11111111", 1, 1, 300,
             json.dumps(snapshot, ensure_ascii=False))
@@ -210,7 +155,7 @@ def _recovery_lock_cases(check):
             line = child.stdout.readline().strip()
             check("R1 子进程持有设备锁", line == "locked", line)
             ledger = db.Ledger(path)
-            service = svc.Service(None, ledger, slots=[1], hf_mode="multi")
+            service = svc.Service(None, ledger, slots=[1])
             recovered = service.resume_sessions()
             check("R1 恢复遇到设备占用时跳过",
                   recovered == []
@@ -249,6 +194,8 @@ def _recovery_lock_cases(check):
 
 
 def selftest():
+    from unittest.mock import patch
+
     sys.path.insert(0, os.path.dirname(HERE))
     from simulator import nodes as sim
     from simulator.server import serve_nodes
@@ -348,7 +295,7 @@ def selftest():
                     hf_addr, lock_addr, lf_addr, timeout=0.5, lf_timeout=0.6)
                 transport.open()
                 service = svc.Service(transport, ledger, adm, source="cli",
-                                      slots=[1, 2], hf_mode="multi")
+                                      slots=[1, 2])
                 service.login("admin", "test-password")
 
                 # ---------------------------------------------------- 低频协议
@@ -541,7 +488,7 @@ def selftest():
                 setup()
                 session = service.start_borrow(T1.hex().upper())
                 service2 = svc.Service(transport, ledger, adm, source="cli",
-                                       slots=[1, 2], hf_mode="multi")
+                                       slots=[1, 2])
                 service2.resume_sessions()
                 check("重启保留待关柜会话",
                       ledger.get_session(session["session_id"])["status"]
@@ -579,7 +526,7 @@ def selftest():
                 session = service.start_borrow(T1.hex().upper())
                 hf.remove_from(1)
                 narrowed = svc.Service(transport, ledger, adm, source="cli",
-                                       slots=[1], hf_mode="multi")
+                                       slots=[1])
                 result = narrowed.finish_borrow(session["session_id"])
                 check("R2 配置缩减不结算",
                       result["status"] == "review"
@@ -588,12 +535,12 @@ def selftest():
                       and not [row for row in ledger.list_ledger(1000)
                                if row["session_id"] == session["session_id"]])
                 widened = svc.Service(transport, ledger, adm, source="cli",
-                                      slots=[1, 2, 3], hf_mode="multi")
+                                      slots=[1, 2, 3])
                 result = widened.finish_borrow(session["session_id"])
                 check("R2 配置增加不结算", result["status"] == "review"
                       and ledger.get_card(LFC.hex().upper())["balance"] == 2000)
                 renumbered = svc.Service(transport, ledger, adm, source="cli",
-                                         slots=[2, 3], hf_mode="multi")
+                                         slots=[2, 3])
                 result = renumbered.finish_borrow(session["session_id"])
                 check("R2 柜格编号更换不结算", result["status"] == "review"
                       and ledger.get_card(LFC.hex().upper())["balance"] == 2000)
@@ -604,6 +551,36 @@ def selftest():
 
                 # ---------------------------------------------------- R3 射频错误
                 setup()
+                bit_error = hf._err(rp.CMD_REQUEST, 27)
+                success = hf._ok(rp.CMD_REQUEST, b"\x04\x00")
+                no_tag = hf._err(rp.CMD_REQUEST, 20)
+                with patch.object(transport, "xfer_hf", return_value=bit_error) as send:
+                    check("连接自检收到 27 仍在线", "在线" in service.ping_hf() and send.call_count == 1)
+                    health = service.health_check()
+                    check("射频错误与掉线分别报告", health["hf"] and health["hf_warning"]
+                          and "27" in health["hf_detail"])
+                select = rp.build_ant_select(1)
+                diag = rp.build(rp.CMD_REQUEST, bytes([28, 0x1C, 2, 1, 3]))
+                with patch.object(transport, "xfer_hf", side_effect=[select, diag, select, no_tag]):
+                    result = service._slot_uid(1)
+                    check("无卡应答不能覆盖 28 和寄存器现场", result["state"] == "unknown"
+                          and "IRQ=1C ERR=02 FIFO=1" in result["detail"])
+                with patch.object(service, "_inventory_round", side_effect=[
+                        ({}, False, "柜格 5：射频应答位数错误（27）"),
+                        ({5: {"state": "empty", "uid": None}}, True, "")]):
+                    snap, detail, _ = service._trusted_snapshot([5], rounds=2, max_attempts=2)
+                    check("最后一轮正常仍能定位前一轮故障", snap is None and "柜格 5" in detail
+                          and "27" in detail)
+                with patch.object(transport, "xfer_hf",
+                                  side_effect=[select, bit_error, select, no_tag]):
+                    check("异常后紧接无卡不能确认空柜", service._slot_uid(1)["state"] == "unknown")
+                notes = []
+                with patch.object(transport, "xfer_hf", side_effect=[
+                    select, bit_error, select, success, hf._ok(rp.CMD_ANTICOLL, T1)
+                ]):
+                    recovered = service._slot_uid(1, notes)
+                    check("同格重试恢复 UID 并记录原因",
+                          recovered["uid"] == T1.hex().upper() and "27" in notes[0])
                 with service._device_session():
                     hf.request_fault = 20
                     empty_result = service._slot_uid(1)
@@ -968,7 +945,7 @@ def selftest():
         cfg_path = os.path.join(folder, "config.ini")
         with open(cfg_path, "w", encoding="utf-8") as handle:
             handle.write(
-                "[net]\nmode = wifi\nhf_host = 192.168.0.161:4001\n"
+                "[net]\nmode = wifi\nhf_host = 192.168.0.160:4001\n"
                 "lock_host = 192.168.0.166:4001\ntimeout = 2.0\n"
                 "[port]\nhf = COM8\nlock = COM2\n")
         import start as start_mod
@@ -986,15 +963,14 @@ def selftest():
             handle.write(
                 "[net]\nmode = wifi\nhf_host = 10.0.0.2:4001\n"
                 "lock_host = 10.0.0.3:4001\nlf_host = 10.0.0.4:4001\n"
-                "hf_mode = single\nhf_channels = 3\n")
+                "hf_channels = 3\n")
         start_mod.CONF_PATH = cfg_path
         try:
             new_cfg = start_mod.load_config()
         finally:
             start_mod.CONF_PATH = original
-        check("新低频与高频模式可配置",
+        check("低频地址与高频通道可配置",
               link.fmt_addr(new_cfg["lf_addr"]) == "10.0.0.4:4001"
-              and new_cfg["hf_mode"] == "single"
               and new_cfg["hf_channels"] == [3])
 
     passed = 0
@@ -1016,7 +992,7 @@ def probe(cfg):
              link.fmt_addr(cfg["lf_addr"]) if cfg.get("lf_addr") else "无低频"))
     transport = link.SocketTransport(
         cfg["hf_addr"], cfg["lock_addr"], cfg.get("lf_addr"), cfg["timeout"],
-        lf_timeout=cfg.get("lf_timeout"))
+        lf_timeout=cfg.get("lf_timeout"), lock_timeout=cfg.get("lock_timeout"))
     try:
         transport.open()
     except OSError as exc:
@@ -1024,8 +1000,8 @@ def probe(cfg):
         print("")
         print("排查顺序：")
         print("  1 节点是否上电，S1 是否拨到中间")
-        print("  2 PC 是否连上 12 号节点的 AP（FRO-RFID-xxxx，密码 12345678）")
-        print("  3 地址是否与 config.ini 一致（出厂 .161:4001 / .166:4001）")
+        print("  2 PC 和三个节点是否接入同一个无线网络")
+        print("  3 三个节点的地址和端口是否与 config.ini 一致")
         print("  4 也可先用 TCP&UDP 测试工具手动连一次确认")
         return 1
 
@@ -1033,15 +1009,13 @@ def probe(cfg):
     try:
         print("高频节点 %s" % link.fmt_addr(cfg["hf_addr"]))
         t0 = time.time()
-        resp = transport.xfer_hf(rp.build(rp.CMD_REQUEST, bytes([0x52])))
+        status, data = svc.Service(transport, None)._read_hf_once(None)
         cost = (time.time() - t0) * 1000
-        cmd, status, data, rule = rp.parse(resp)
         if status == 0:
-            print("  寻卡成功：ATQA %s（校验规则 %s，往返 %.0f ms）"
-                  % (" ".join("%02X" % b for b in data), rule, cost))
+            print("  寻卡成功：ATQA %s（耗时 %.0f ms）" % (data.hex(" ").upper(), cost))
         else:
-            print("  链路正常，但寻卡返回 %s（卡没放天线上？）"
-                  % rp.fault_text(status))
+            print("  节点在线，寻卡返回 %s" % svc.Service._rf_detail(status, data))
+            ok = status == 20
 
         if cfg.get("lf_addr"):
             print("低频节点 %s" % link.fmt_addr(cfg["lf_addr"]))
@@ -1078,8 +1052,6 @@ def probe(cfg):
 
 
 def main():
-    here = os.path.dirname(os.path.abspath(__file__))
-    sys.path.insert(0, here)
     from start import load_config
 
     ap = argparse.ArgumentParser(description="WiFi 链路自检")
@@ -1104,10 +1076,11 @@ def main():
     if args.timeout:
         cfg["timeout"] = float(args.timeout)
         cfg["lf_timeout"] = float(args.timeout)
+        cfg["lock_timeout"] = float(args.timeout)
 
     if args.scan:
         print("模式：%s" % cfg["mode"])
-        print("高频：%s（%s）" % (link.fmt_addr(cfg["hf_addr"]), cfg["hf_mode"]))
+        print("多路高频：%s" % link.fmt_addr(cfg["hf_addr"]))
         print("低频：%s" % (link.fmt_addr(cfg["lf_addr"]) if cfg.get("lf_addr") else "未配置"))
         print("门禁：%s" % link.fmt_addr(cfg["lock_addr"]))
         print("柜格通道：%s" % ",".join(str(c) for c in cfg["hf_channels"]))

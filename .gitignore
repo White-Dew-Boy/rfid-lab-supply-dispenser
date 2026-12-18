@@ -15,7 +15,6 @@ Thumbs.db
 Desktop.ini
 
 # Keil 本机设置和编译输出
-/code/firmware/hf_node/SL601F
 /code/firmware/hf_multi_node/out/
 /code/firmware/lf_node/out/
 /code/firmware/lock_node/out/
@@ -34,4 +33,3 @@ Desktop.ini
 *.[Bb][Aa][Kk]
 *.orig
 *.before_cfg
-/code/firmware/hf_node/_wallet*.txt

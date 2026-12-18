@@ -6,11 +6,11 @@
 充值、发卡、卡片启停、门禁写操作、完整台账和导出都由服务层再次校验会话。
 """
 
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import wraps
 import os
 import sys
-from threading import Thread
+from threading import Thread, current_thread
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
@@ -30,7 +30,6 @@ DEFAULT_CFG = {
     "hf_addr": ("192.168.0.160", 4001),
     "lock_addr": ("192.168.0.166", 4001),
     "lf_addr": ("192.168.0.162", 4001),
-    "hf_mode": "multi",
     "hf_channels": [1, 2],
     "timeout": 2.0,
     "lf_timeout": 2.0,
@@ -79,14 +78,14 @@ AUDIT_STATUS_LABELS = {
 }
 
 
-def _open_and_probe(transport, slave, slots, hf_mode, future):
+def _open_and_probe(transport, slave, slots, future):
     """在后台打开链路并检查三个节点，只将结果交回界面。"""
     if not future.set_running_or_notify_cancel():
         return
     phase = "打开传输链路"
     try:
         transport.open()
-        service = svc.Service(transport, None, slots=slots, hf_mode=hf_mode)
+        service = svc.Service(transport, None, slots=slots)
         phase = "低频读卡器"
         try:
             lf_state = service.ping_lf()
@@ -96,9 +95,9 @@ def _open_and_probe(transport, slave, slots, hf_mode, future):
             else:
                 raise
         phase = "柜内高频读卡器"
-        card_present = service.ping_hf()
+        hf_status = service.ping_hf()
         phase = "耗材柜门锁"
-        gate = service.lock_config(slave, tries=1)
+        gate = service.lock_config(slave)
     except Exception as exc:
         try:
             transport.close()
@@ -106,7 +105,7 @@ def _open_and_probe(transport, slave, slots, hf_mode, future):
             pass
         future.set_exception(svc.ServiceError(f"{phase}：{exc}"))
     else:
-        future.set_result((transport, card_present, lf_state, gate))
+        future.set_result((transport, hf_status, lf_state, gate))
 
 
 def _close_unused_connection(future):
@@ -144,6 +143,37 @@ def _parse_adjustments(text):
                 raise ValueError("库存调整状态只能是 missing/borrowed/hold 或柜格号") from None
             out.append({"uid": uid, "status": "in_stock", "slot": slot})
     return out
+
+
+def _device_call(method, label):
+    """只调度设备通信。盘点内的选路和读卡直接在同一个工作线程执行。"""
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        if current_thread() is not self.ui_thread:
+            return method(self, *args, **kwargs)
+        return self.run_io(label, method, self, *args, **kwargs)
+    return call
+
+
+class GuiService(svc.Service):
+    """业务事务、权限检查和 SQLite 连接仍归界面线程所有。"""
+    def __init__(self, run_io, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ui_thread = current_thread()
+        self.run_io = run_io
+        self.scan_round = 0
+
+    _trusted_snapshot = _device_call(svc.Service._trusted_snapshot, "正在盘点")
+    _slot_uid = _device_call(svc.Service._slot_uid, "正在读取柜格标签")
+    _read_lf_card = _device_call(svc.Service._read_lf_card, "正在读取领用卡")
+    _lock_xfer = _device_call(svc.Service._lock_xfer, "正在与门禁通信")
+    _open_gate = _device_call(svc.Service._open_gate, "正在开柜")
+    _send_unlock_once = _device_call(svc.Service._send_unlock_once, "正在开柜")
+    health_check = _device_call(svc.Service.health_check, "正在检查连接")
+
+    def _inventory_round(self, *args, **kwargs):
+        self.scan_round += 1
+        return super()._inventory_round(*args, **kwargs)
 
 
 def _guarded(method):
@@ -185,9 +215,13 @@ class App(tk.Tk):
             self.cfg.update(cfg)
         self.ledger = db.Ledger(db_path or DB_PATH)
         self.auth = auth_mod.AuthManager(auth_path)
-        self.service = svc.Service(
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rfid")
+        self._io_busy = False
+        self._close_pending = False
+        self.service = GuiService(self._run_io,
             None, self.ledger, self.auth, source="gui",
-            slots=self.cfg.get("hf_channels"), hf_mode=self.cfg.get("hf_mode", "multi"))
+            slots=self.cfg.get("hf_channels"),
+            inventory=self.cfg.get("inventory"))
         self.connected = False
         self.connection_future = None
         self.connection_poll = None
@@ -329,7 +363,8 @@ class App(tk.Tk):
                 link.parse_addr(self.lock_entry.get().strip()),
                 link.parse_addr(lf_text) if lf_text else None,
                 self.cfg.get("timeout", 2.0),
-                lf_timeout=self.cfg.get("lf_timeout", 2.0))
+                lf_timeout=self.cfg.get("lf_timeout", 2.0),
+                lock_timeout=self.cfg.get("lock_timeout", 5.0))
         return svc.SerialTransport(
             self.hf_entry.get().strip(), self.lock_entry.get().strip(),
             self.lf_entry.get().strip() or None,
@@ -803,7 +838,54 @@ class App(tk.Tk):
         self.auth_label.config(
             text="管理员：%s（剩余 %d 秒）" % (actor, int(self.auth.remaining())))
 
+    def _run_io(self, label, method, *args, **kwargs):
+        """等待设备期间继续处理 Tk 消息，禁止重入和中途关闭串口。"""
+        if self._io_busy:
+            raise svc.ServiceError("设备正在通信，请稍后再试")
+
+        def controls(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, (ttk.Button, ttk.Entry, ttk.Combobox, ttk.Radiobutton)):
+                    if not child.instate(["disabled"]):
+                        yield child
+                else:
+                    yield from controls(child)
+
+        enabled = list(controls(self))
+        previous = self.link_status.cget("text")
+        done = tk.BooleanVar(self)
+        self._io_busy = True
+        self.service.scan_round = 0
+        try:
+            for widget in enabled:
+                widget.state(["disabled"])
+            future = self._worker.submit(method, *args, **kwargs)
+
+            def poll():
+                if future.done():
+                    done.set(True)
+                    return
+                count = self.service.scan_round
+                suffix = f" · 第 {count}/{self.service.inventory.max_rounds} 轮" if count else ""
+                self.link_status.config(text=label + suffix + "…")
+                self.after(20, poll)
+
+            self.after(0, poll)
+            self.wait_variable(done)
+            return future.result()
+        finally:
+            self._io_busy = False
+            self.link_status.config(text=previous)
+            for widget in enabled:
+                widget.state(["!disabled"])
+            if self._close_pending:
+                self._close_pending = False
+                self.after_idle(self.close)
+
     def _session_tick(self):
+        if self._io_busy:
+            self.after(1000, self._session_tick)
+            return
         if self.admin_tabs_visible and not self.auth.is_admin():
             try:
                 self.service.logout(source="gui", detail="空闲超时")
@@ -830,19 +912,27 @@ class App(tk.Tk):
         self.link_status.config(text=text, foreground=colors.get(level, "#555555"))
 
     def _health_tick(self):
-        """定时轻量探测两个节点，只更新提示，不延长管理员会话。"""
-        if self.connected and self.connection_future is None and not self._action_running:
+        """定时检查三个节点，继电器动作期间跳过门禁查询。"""
+        if (self.connected and self.connection_future is None and not self._action_running
+                and not self._io_busy and self.grab_current() is None):
             try:
                 result = self.service.health_check(self.slave)
             except Exception as exc:
                 self._register_health_failure("连接检查失败", str(exc))
             else:
+                if result.get("gate"):
+                    self._show_gate_config(result["gate"])
                 if result["busy"]:
                     self._health_failures = 0
                     self._set_link_status("节点被占用，未探测", "warn")
+                elif result.get("lock_busy") and result["hf"] and result["lf"]:
+                    self._set_link_status("开锁中，稍后检查门禁", "warn")
                 elif result["hf"] and result["lf"] and result["lock"]:
                     self._health_failures = 0
-                    self._set_link_status("连接正常", "ok")
+                    if result.get("hf_warning"):
+                        self._set_link_status("高频在线，当前天线" + result["hf_detail"], "warn")
+                    else:
+                        self._set_link_status("连接正常", "ok")
                     if self._last_health_state is False:
                         self.log("连接检查恢复正常")
                     self._last_health_state = True
@@ -857,7 +947,7 @@ class App(tk.Tk):
                         parts.append("低频节点无响应")
                         if result["lf_detail"]:
                             detail.append("低频：%s" % result["lf_detail"])
-                    if not result["lock"]:
+                    if not result["lock"] and not result.get("lock_busy"):
                         parts.append("门禁节点无响应")
                         if result["lock_detail"]:
                             detail.append("门禁：%s" % result["lock_detail"])
@@ -939,7 +1029,7 @@ class App(tk.Tk):
         self.log("正在连接读卡器和耗材柜门锁…")
         Thread(
             target=_open_and_probe,
-            args=(transport, self.slave, self.service.slots, self.service.hf_mode,
+            args=(transport, self.slave, self.service.slots,
                   self.connection_future),
             daemon=True,
         ).start()
@@ -953,7 +1043,7 @@ class App(tk.Tk):
 
         self.connection_future = self.connection_poll = None
         try:
-            transport, card_present, lf_state, gate = future.result()
+            transport, hf_status, lf_state, gate = future.result()
         except svc.ServiceError as exc:
             self._set_connection_state(False)
             self._set_link_status("连接失败", "error")
@@ -961,6 +1051,8 @@ class App(tk.Tk):
             return
 
         self.service.t = transport
+        self.service.lock_hold_ms = gate["hold_ms"]
+        self.service.lock_ready_at = 0.0
         self.connected = True
         self._set_connection_state(False)
         if mode == "wifi":
@@ -985,7 +1077,6 @@ class App(tk.Tk):
             lf_status = "在线，已读到卡"
         else:
             lf_status = "在线，当前无卡"
-        hf_status = "在线" if card_present else "在线，未检测到卡片"
         prefix = self.startup_warning_text + "\n" if self.startup_warning_text else ""
         self.log(prefix + warning +
                  f"低频：{lf_status}\n柜内高频：{hf_status}\n柜门锁：在线")
@@ -1023,6 +1114,10 @@ class App(tk.Tk):
         self.log(message)
 
     def close(self):
+        if self._io_busy:
+            self._close_pending = True
+            return
+        self._worker.shutdown(wait=False)
         if self.connection_future is not None:
             self.after_cancel(self.connection_poll)
             self.connection_future.add_done_callback(_close_unused_connection)
@@ -1101,6 +1196,9 @@ class App(tk.Tk):
             tree.insert("", "end", values=("—", "—", "—", self.inventory_failure["detail"]))
         elif not rows:
             tree.insert("", "end", values=("—", "—", "—", "暂无盘点，请先刷新"))
+        elif snapshot:
+            for note in snapshot.get("notes", []):
+                tree.insert("", "end", values=("—", "—", "重试记录", note))
         for row in rows:
             tree.insert("", "end", values=row)
 
@@ -1325,7 +1423,6 @@ class App(tk.Tk):
                      % (r["session_id"][:12], item["goods"]))
             self.log("已开柜：%s。请取走标签 %s 对应的包装，关好柜门后点击「关柜复盘」。"
                      % (item["goods"], item["uid"]))
-            self.refresh_gate()
             self.do_refresh_balance()
         except Exception as exc:
             self.log("领用失败：%s" % _display_detail(exc))
@@ -1352,7 +1449,6 @@ class App(tk.Tk):
                     text="会话 %s 待核对，请管理员现场核查后处理" % session_id[:12])
             self.refresh_goods()
             self.refresh_ledger()
-            self.refresh_gate()
             self.do_refresh_balance()
             if self.auth.is_admin():
                 self.refresh_sessions()
@@ -1827,7 +1923,7 @@ class App(tk.Tk):
             r = self.service.manual_open_gate(self.slave, source="gui")
             self.log("耗材柜已解锁，时长 %d 毫秒（操作 %s）"
                      % (r["hold_ms"], r["operation_id"][:8]))
-            self.refresh_gate()
+            self._show_gate_config(r)
             self.refresh_audit()
         except Exception as exc:
             self._action_failed("手动开柜失败", exc)
@@ -1928,7 +2024,7 @@ def selftest():
             auth_mod.initialize_credentials(auth_path, "admin", "test-password")
 
             cfg = {"mode": "wifi", "hf_addr": hf_addr, "lock_addr": lock_addr,
-                   "lf_addr": lf_addr, "hf_mode": "multi", "hf_channels": [1, 2],
+                   "lf_addr": lf_addr, "hf_channels": [1, 2],
                    "timeout": 2.0, "lf_timeout": 2.0}
             app = App(db_path=db_path, slave=SLAVE, auto_connect=True, cfg=cfg,
                       config_path=os.path.join(temp.name, "config.ini"),
@@ -1951,7 +2047,16 @@ def selftest():
             check("普通模式隐藏柜内标签台账",
                   app.nb.tab(app.tab_tags, "state") == "hidden")
 
+            # 模拟高频帧分两段返回，确认等待期间 Tk 仍然能处理事件。
+            heartbeat = []
+            hf.split_next = True
+            app.after(40, lambda: heartbeat.append(
+                app._io_busy and app.connection_button.instate(["disabled"])
+                and app.diagnostics_refresh_button.instate(["disabled"])))
             app.do_refresh_inventory()
+            check("慢速盘点期间界面响应且禁止重复操作",
+                  heartbeat == [True] and not app._io_busy
+                  and app.connection_button.instate(["!disabled"]))
             summary = app.inventory_summary.cget("text")
             check("未入库标签计入读到数量但不可领用",
                   "读到 2 枚标签" in summary and "可领用 0 件" in summary)
@@ -2036,13 +2141,21 @@ def selftest():
             first = app.goods_tree.get_children()[0]
             app.goods_tree.selection_set(first)
             opens = len(lock.open_events)
-            app.do_borrow()
+            with patch.object(app.service.t, "xfer_lock", wraps=app.service.t.xfer_lock) as io:
+                app.do_borrow()
+                check("领用开锁后不立即查询门禁", io.call_count == 1)
+                app.service.lock_ready_at = time.monotonic() + 10
+                result = app.service.health_check(app.slave)
+                check("开锁中跳过门禁检查", result.get("lock_busy") and io.call_count == 1)
             settle()
             session_id = app.current_session_id
             check("开柜只发一次指令",
                   session_id is not None and len(lock.open_events) == opens + 1)
             hf.remove_from(1)
-            app.do_finish_borrow()
+            with patch.object(app.service.t, "xfer_lock", wraps=app.service.t.xfer_lock) as io:
+                app.do_finish_borrow()
+                check("关柜复盘不访问门禁", io.call_count == 0)
+            app.service.lock_ready_at = 0
             settle()
             card = app.ledger.get_card(LFC.hex().upper())
             borrows = [row for row in app.ledger.list_ledger(1000)

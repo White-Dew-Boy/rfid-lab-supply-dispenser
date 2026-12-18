@@ -1,30 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WiFi 链路：用实验箱自带的 WiFi 模块代替 USB 转串口线。
-
-硬件原理
-  每块节点板都带一个 HLK-RM04 串口转 WiFi 模块，节点板 S1 开关三档：
-    左  STC 串口 ↔ DB9          有线；烧固件、配置 WiFi 模块时用
-    中  STC 串口 ↔ WiFi 模块    正常运行（本模块对应这一档）
-    右  WiFi 模块 ↔ DB9         用串口配置模块时用
-  模块工作在 TCP 服务器模式（出厂端口 4001），把 TCP 收到的字节原样转给
-  STC 串口，把串口收到的字节原样发回 TCP。所以本模块只把"串口读写"换成
-  "socket 收发"，帧格式（高频 AA BB 帧、门禁 Modbus RTU）与业务层完全不变。
-
-  出厂网络拓扑（指导书第 205–218 页《将物联网 RFID 实验箱恢复到出厂状态》）：
-    12 号门禁节点   WiFi AP 模式     192.168.0.166:4001
-    3 号高频节点    WiFi 网卡模式    192.168.0.161:4001（加入 12 号的 AP）
-    4 号低频节点    同上             192.168.0.162:4001
-    PC 连 12 号的 AP（FRO-RFID-xxxx，密码 12345678），开两条 TCP 客户端。
-
-TCP 与串口的差别
-  串口也是字节流，但一次 read 基本拿到一帧；TCP 同样是字节流且没有报文边界，
-  一次 recv 可能只有半帧、或一帧半、或两帧粘在一起，所以必须按帧边界重组：
-    高频  hf_frame_slice()      按 AA BB + 长度字段 + 逃逸规则
-    门禁  lock_response_end()   按功能码推长度，再退化为逐长度验 CRC
-
-  注意：高频扣款不是幂等操作，连接中断后本模块只断开、不自动重发，
-  由上层决定是否重试；门禁的寄存器读写与重试由 service.Service 负责。
-"""
+"""WiFi 串口透传。使用三个独立 TCP 连接，按各节点帧格式重组字节流。"""
 
 from __future__ import annotations
 
@@ -49,10 +24,10 @@ MAX_HF_LENGTH = 300
 
 # --------------------------------------------------------------------- 地址
 def parse_addr(text, default_port=DEFAULT_PORT):
-    """把 "192.168.0.161:4001" 或 "192.168.0.161" 解析成 (host, port)。"""
+    """把 "192.168.0.160:4001" 或 "192.168.0.160" 解析成 (host, port)。"""
     s = (text or "").strip()
     if not s:
-        raise ValueError("地址为空，应形如 192.168.0.161:4001")
+        raise ValueError("地址为空，应形如 192.168.0.160:4001")
     if ":" in s:
         host, _, port = s.rpartition(":")
         host = host.strip()
@@ -130,6 +105,9 @@ def lock_response_end(buf, sent_len=0):
     本实验箱门禁固件对写寄存器是整帧回显（长度等于请求，实测 11 字节），
     标准 Modbus 写应答则是 8 字节；两种都试，最后退化为逐长度验 CRC。
     """
+    # 从机忙等 Modbus 异常应答只有 5 字节。
+    if len(buf) >= 5 and buf[1] & 0x80 and _crc_ok(bytes(buf[:5])):
+        return 5
     candidates = []
     if sent_len:
         candidates.append(sent_len)
@@ -176,11 +154,12 @@ class SocketTransport:
     """
 
     def __init__(self, hf_addr, lock_addr, lf_addr=None, timeout=2.0,
-                 lf_timeout=None, lf_quiet=0.35):
+                 lf_timeout=None, lf_quiet=0.35, lock_timeout=None):
         self.hf_addr = tuple(hf_addr)
         self.lock_addr = tuple(lock_addr)
         self.lf_addr = tuple(lf_addr) if lf_addr else None
         self.timeout = float(timeout)
+        self.lock_timeout = self.timeout if lock_timeout is None else float(lock_timeout)
         self.lf_timeout = float(lf_timeout) if lf_timeout else self.timeout
         self.lf_quiet = float(lf_quiet)
         self.sh = None
@@ -220,8 +199,13 @@ class SocketTransport:
         addr = self._addr(which)
         if addr is None:
             raise ConnectionError("未配置低频节点地址")
-        sock = socket.create_connection(addr, timeout=self.timeout)
-        sock.settimeout(self.timeout)
+        try:
+            timeout = self.lock_timeout if which == "lock" else self.timeout
+            sock = socket.create_connection(addr, timeout=timeout)
+        except OSError as exc:
+            node = {"hf": "柜内高频读卡器", "lock": "门禁", "lf": "低频读卡器"}[which]
+            reason = "连接超时" if isinstance(exc, TimeoutError) else str(exc)
+            raise ConnectionError(f"{node} {fmt_addr(addr)}：{reason}") from exc
         if which == "hf":
             self.sh = sock
         elif which == "lock":
@@ -309,19 +293,21 @@ class SocketTransport:
         不在这里自动重发：高频扣款重复发送会重复扣钱。
         """
         sock = self._ensure(which)
-        deadline = time.time() + self.timeout
+        timeout = self.lock_timeout if which == "lock" else self.timeout
+        deadline = time.monotonic() + timeout
         buf = bytearray()
         try:
+            sock.settimeout(timeout)
             sock.sendall(bytes(frame))
             while True:
                 got = slicer(buf)
                 if got is not None:
                     start, end = got
                     return bytes(buf[start:end])
-                left = deadline - time.time()
+                left = deadline - time.monotonic()
                 if left <= 0:
                     raise TimeoutError(
-                        "WiFi 应答超时（%s，%.1f 秒）" % (which, self.timeout))
+                        "WiFi 应答超时（%s，%.1f 秒）" % (which, timeout))
                 sock.settimeout(min(0.2, max(0.02, left)))
                 try:
                     chunk = sock.recv(256)
@@ -340,6 +326,6 @@ if __name__ == "__main__":
     import sys
 
     print("地址解析示例：")
-    for text in ("192.168.0.161:4001", "192.168.0.166", " 10.0.0.2:4001 "):
+    for text in ("192.168.0.160:4001", "192.168.0.166", " 10.0.0.2:4001 "):
         print("  %-22s -> %s" % (text, fmt_addr(parse_addr(text))))
     sys.exit(0)

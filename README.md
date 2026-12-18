@@ -23,7 +23,6 @@
 | [课程设计报告](docs/RFID课程设计报告.md) | 当前方案、操作步骤和验收结果 |
 | [code/simulator](code/simulator/) | 可独立启动的低频、高频和门禁 TCP 模拟节点 |
 | [code/firmware](code/firmware/README.md) | 节点工程清单、协议和产物路径 |
-| [code/firmware/hf_node](code/firmware/hf_node/) | 3 号单路高频节点的 Keil C51 工程 |
 | [code/firmware/lock_node](code/firmware/lock_node/) | 12 号门禁节点的 Keil C51 工程，Modbus RTU 控制继电器 |
 | [code/tools](code/tools/) | 串口调试和固件维护脚本 |
 | [docs](docs/) | [课程设计报告](docs/RFID课程设计报告.md)、[设计计划](docs/课程设计计划.md)、[设计-1](docs/设计-1.md)、[设计-2](docs/设计-2.md)、[帧格式表](docs/帧格式表.md)和[课堂测试清单](docs/课堂测试清单.md) |
@@ -35,7 +34,6 @@
 | 4 号低频 | 读领用卡 | [lf_node](code/firmware/lf_node/)，基于实训 1 的只读版本 | 请求 `FF FF 0A`，应答 5 字节卡号或单字节 `FF` |
 | 2 号多路高频 | 柜格盘点 | [hf_multi_node](code/firmware/hf_multi_node/)，基于实训 5 源码 | `0x11FF` 选路，回显 `AA BB 06 00 00 00 FF 11 通道 校验`；寻卡状态 20 为无标签，29 为射频异常 |
 | 12 号门禁 | 开柜 | [lock_node](code/firmware/lock_node/) | Modbus `0x0078` 开锁、`0x0080` 配置 |
-| 3 号单路高频 | 单格验证 | [hf_node](code/firmware/hf_node/) | `0x0201` / `0x0202`，寻卡状态 20 和 29 与多路节点一致 |
 
 固件工程及 HEX 输出路径见 [节点固件说明](code/firmware/README.md)。仓库交付源码，真机联调前从当前工程生成 HEX。原版高频固件会把多种寻卡失败都回成状态 20，自动结算应使用可区分无标签和射频异常的版本。
 
@@ -46,7 +44,6 @@
 | 4 号低频 | `192.168.0.162:4001` |
 | 2 号多路高频 | `192.168.0.160:4001` |
 | 12 号门禁 | `192.168.0.166:4001` |
-| 3 号单路高频（候选） | `192.168.0.161:4001` |
 
 ## 运行上位机
 
@@ -108,12 +105,11 @@ python code/host selftest
 ```powershell
 python code/host --serial status
 python code/host --lf-ip 192.168.0.162:4001 --hf-ip 192.168.0.160:4001 status
-python code/host --hf-mode single --hf-channels 1 status
-python code/host --hf-mode multi --hf-channels "1,2" gui
-python code/host --hf-mode multi --hf-channels "1,2,3,4,5,6,7,8" gui
+python code/host --hf-channels "1,2" gui
+python code/host --hf-channels "1,2,3,4,5,6,7,8" gui
 ```
 
-需要长期启用八路时，在 `code/host/config.ini` 的 `[net]` 设置 `hf_mode = multi` 和 `hf_channels = 1,2,3,4,5,6,7,8`，然后重启上位机。命令行参数只覆盖本次运行。本机配置优先于程序的 1、2 路默认值。应在没有未结束领用会话时变更通道，关柜复盘会核对开柜时的通道集合与模式。
+需要长期启用八路时，在 `code/host/config.ini` 的 `[net]` 设置 `hf_channels = 1,2,3,4,5,6,7,8`，然后重启上位机。命令行参数只覆盖本次运行。本机配置优先于程序的 1、2 路默认值。应在没有未结束领用会话时变更通道，关柜复盘会核对开柜时的通道集合。
 
 ## 模拟与自测
 
@@ -140,7 +136,7 @@ python code/simulator --lf-uid A1B2C3D4E5 --slot1 11111111 --slot2 22222222
 模拟窗口可分别放入或取出 1、2 号柜格标签。「低频应答状态」可在启动前设置，也可在运行时即时切换。以下命令固定使用两格，便于复现课堂清单：
 
 ```powershell
-python code/host --tcp --lf-ip 127.0.0.1:4103 --hf-ip 127.0.0.1:4101 --lock-ip 127.0.0.1:4102 --hf-mode multi --hf-channels "1,2" gui
+python code/host --tcp --lf-ip 127.0.0.1:4103 --hf-ip 127.0.0.1:4101 --lock-ip 127.0.0.1:4102 --hf-channels "1,2" gui
 ```
 
 模拟器的开锁计数沿用门禁节点 `0x0081`，可在 **终端管理 → 耗材柜门锁** 刷新查看。

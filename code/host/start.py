@@ -2,11 +2,8 @@
 """图形界面与命令行并存的上位机入口。
 
 连接方式（config.ini）
-  默认 WiFi：走实验箱自带的 HLK-RM04 串口转 WiFi 模块，TCP 透传。
-      12 号门禁节点出厂为 AP（192.168.0.166:4001），
-      3 号高频节点加入同一个 AP（192.168.0.161:4001），
-      PC 连 12 号的 AP 后各开一条 TCP 客户端。
-  串口回退：USB 转串口线，9600-8-N-1；烧固件与配置 WiFi 模块时必须用这条。
+  WiFi 模式下电脑与三个节点加入同一网络，节点作为 TCP 服务器。
+  串口模式下每个节点使用独立的 COM 口，参数为 9600-8-N-1。
 
 图形界面
   python start.py gui              打开窗口，普通模式
@@ -44,13 +41,13 @@
   python start.py --hf-ip 192.168.0.160:4001 status  改多路高频节点地址
   python start.py --lf-ip 192.168.0.162:4001 status  改低频节点地址
   python start.py --lock-ip 192.168.0.166:4001 status
-  python start.py --hf-mode single status            单路高频模式
   python start.py --hf-channels 1,2 status           启用两个柜格通道
   python start.py --net-timeout 3 status             放宽 WiFi 超时
 """
 
 import argparse
 import configparser
+from dataclasses import fields
 import getpass
 import os
 import sys
@@ -73,9 +70,9 @@ DEFAULT_CFG = {
     "hf": "192.168.0.160:4001",         # 2 号多路高频节点
     "lock": "192.168.0.166:4001",       # 12 号门禁节点
     "lf": "192.168.0.162:4001",         # 4 号低频节点
-    "hf_mode": "multi",                 # single | multi
     "hf_channels": [1, 2],
     "timeout": 2.0,
+    "lock_timeout": 5.0,
     "lf_timeout": 2.0,
     "port_hf": "COM8",
     "port_lock": "COM2",
@@ -102,7 +99,15 @@ def load_config():
     if os.path.isfile(CONF_PATH):
         cp = configparser.ConfigParser()
         cp.read(CONF_PATH, encoding="utf-8")
+        if cp.has_section("inventory"):
+            cfg["inventory"] = svc.InventorySettings(**{
+                f.name: cp.getint("inventory", f.name, fallback=f.default)
+                for f in fields(svc.InventorySettings)
+            })
         if cp.has_section("net"):
+            cfg["lock_timeout"] = cp.getfloat("net", "lock_timeout", fallback=cfg["lock_timeout"])
+            if not 0 < cfg["lock_timeout"] < float("inf"):
+                raise ValueError("config.ini 的 lock_timeout 必须为正数")
             if cp.has_option("net", "mode"):
                 cfg["mode"] = cp.get("net", "mode").strip().lower() or cfg["mode"]
             if cp.has_option("net", "hf_host"):
@@ -111,8 +116,6 @@ def load_config():
                 cfg["lock"] = cp.get("net", "lock_host").strip() or cfg["lock"]
             if cp.has_option("net", "lf_host"):
                 cfg["lf"] = cp.get("net", "lf_host").strip()
-            if cp.has_option("net", "hf_mode"):
-                cfg["hf_mode"] = cp.get("net", "hf_mode").strip().lower() or cfg["hf_mode"]
             if cp.has_option("net", "hf_channels"):
                 cfg["hf_channels"] = parse_channels(cp.get("net", "hf_channels"))
             if cp.has_option("net", "timeout"):
@@ -134,9 +137,6 @@ def load_config():
                 cfg["port_lf"] = cp.get("port", "lf").strip()
     if cfg["mode"] not in ("wifi", "serial"):
         raise ValueError("config.ini 的 mode 只能是 wifi 或 serial，当前为 %r" % cfg["mode"])
-    if cfg["hf_mode"] not in ("single", "multi"):
-        raise ValueError("config.ini 的 hf_mode 只能是 single 或 multi，当前为 %r"
-                         % cfg["hf_mode"])
     cfg["hf_addr"] = link.parse_addr(cfg["hf"])
     cfg["lock_addr"] = link.parse_addr(cfg["lock"])
     cfg["lf_addr"] = link.parse_addr(cfg["lf"]) if cfg["lf"] else None
@@ -163,12 +163,11 @@ def apply_overrides(cfg, args):
         cfg["port_lock"] = args.port_lock
     if getattr(args, "port_lf", None):
         cfg["port_lf"] = args.port_lf
-    if getattr(args, "hf_mode", None):
-        cfg["hf_mode"] = args.hf_mode
     if getattr(args, "hf_channels", None):
         cfg["hf_channels"] = parse_channels(args.hf_channels)
     if getattr(args, "net_timeout", None):
         cfg["timeout"] = float(args.net_timeout)
+        cfg["lock_timeout"] = cfg["timeout"]
     if getattr(args, "lf_timeout", None):
         cfg["lf_timeout"] = float(args.lf_timeout)
     return cfg
@@ -194,7 +193,7 @@ def open_service(cfg):
     else:
         transport = link.SocketTransport(
             cfg["hf_addr"], cfg["lock_addr"], cfg.get("lf_addr"), cfg["timeout"],
-            lf_timeout=cfg.get("lf_timeout"))
+            lf_timeout=cfg.get("lf_timeout"), lock_timeout=cfg.get("lock_timeout"))
     try:
         transport.open()
     except OSError:
@@ -202,7 +201,8 @@ def open_service(cfg):
         ledger.close()
         raise
     service = svc.Service(transport, ledger, adm, source="cli",
-                          slots=cfg.get("hf_channels"), hf_mode=cfg.get("hf_mode", "multi"))
+                          slots=cfg.get("hf_channels"),
+                          inventory=cfg.get("inventory"))
     service.resume_sessions()
     _OPEN_SERVICES.append(service)
     return service
@@ -322,6 +322,8 @@ def cmd_inventory(args, cfg):
         state = snapshot["slots"][slot]
         print("柜格 %s：%s" % (slot, state["uid"] if state["state"] == "tag" else "空"))
     print("快照时间：%s" % snapshot["at"])
+    for note in snapshot.get("notes", []):
+        print("重试记录：" + note)
     return 0
 
 
@@ -641,8 +643,6 @@ def build_parser():
     p.add_argument("--lf-ip", default=None, help="低频节点地址，形如 192.168.0.162:4001")
     p.add_argument("--net-timeout", type=float, default=None, help="WiFi 单次收发超时秒数")
     p.add_argument("--lf-timeout", type=float, default=None, help="低频应答截止秒数")
-    p.add_argument("--hf-mode", choices=("single", "multi"), default=None,
-                   help="高频单路或多路模式")
     p.add_argument("--hf-channels", default=None, help="启用的柜格通道，例如 1,2")
     p.add_argument("--port-hf", default=None, help="串口回退时的高频端口，覆盖 config.ini")
     p.add_argument("--port-lock", default=None, help="串口回退时的门禁端口，覆盖 config.ini")
